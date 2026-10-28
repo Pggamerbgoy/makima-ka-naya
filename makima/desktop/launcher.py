@@ -184,6 +184,17 @@ def run_desktop(host: str = "127.0.0.1", port: int = 8000, debug: bool = False) 
                 "--window-size=1280,850",
             ]
             proc = subprocess.Popen(app_args)
+
+            # Ensure window is brought to the absolute foreground in front of the IDE
+            def _bring_to_front():
+                time.sleep(1.2)
+                try:
+                    from makima.tools.os.windows import focus_window
+                    focus_window(title_query="Makima")
+                except Exception:
+                    pass
+            threading.Thread(target=_bring_to_front, daemon=True).start()
+
             try:
                 from makima.overlay.main import _assign_process_to_kill_on_close_job
                 _assign_process_to_kill_on_close_job(proc)
