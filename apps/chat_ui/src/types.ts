@@ -38,6 +38,7 @@ export type UiSettings = {
   theme: 'dark' | 'light'; persona: string; active_backend: string; language: string; max_turns: number;
   temperature: number; response_density: 'compact' | 'balanced' | 'detailed';
   local_session_persistence: boolean; read_aloud: boolean; wake_word_enabled: boolean; voice_name: string;
+  voice_model?: string;
   voice_speed: number; ws_url: string; system_prompt: string;
   thinking_mode?: 'off' | 'auto' | 'on';
   jarvis_mode?: boolean;
@@ -72,12 +73,13 @@ export type SystemStatus = {
 export type VoiceCapabilities = {
   model: string; server_ready: boolean; voices: string[]; input_sample_rate_hz: number;
   output_sample_rate_hz: number; credentials_exposed: boolean;
+  live_models?: Array<{ id: string; name: string; description?: string; input_token_limit?: number; output_token_limit?: number }>;
 };
 
 export const DEFAULT_SETTINGS: UiSettings = {
   theme: 'dark', persona: 'Makima', active_backend: '', language: 'en', max_turns: 30, temperature: 0.7,
   response_density: 'balanced', local_session_persistence: true, read_aloud: false, wake_word_enabled: true,
-  voice_name: '', voice_speed: 1, ws_url: '/ws', system_prompt: '', thinking_mode: 'off',
+  voice_name: '', voice_model: '', voice_speed: 1, ws_url: '/ws', system_prompt: '', thinking_mode: 'off',
   jarvis_mode: true, wake_words: ['makima', 'hey makima', 'jarvis', 'suno makima'],
   followup_window_s: 10, auto_listen_on_start: true,
 };

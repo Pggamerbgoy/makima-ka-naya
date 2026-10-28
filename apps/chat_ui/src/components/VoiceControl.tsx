@@ -278,7 +278,7 @@ export function VoiceControl({ settings, onNotice }: { settings: UiSettings; onN
       ws.onopen = () => {
         ws.send(JSON.stringify({
           type: 'start',
-          model: 'gemini-3.8-live',
+          model: settings.voice_model || undefined,
           voice_name: settings.voice_name || 'Aoede',
         }));
       };
@@ -336,8 +336,8 @@ export function VoiceControl({ settings, onNotice }: { settings: UiSettings; onN
         }
         const rms = Math.sqrt(sumSquares / inputData.length);
 
-        // Barge-in: If Makima is currently speaking and user speaks loudly, halt speaker
-        if (isSpeaking.current && rms > 0.04) {
+        // Barge-in: Only halt speaker on intentional loud user speech (>0.22 RMS) to prevent laptop speaker feedback self-muting
+        if (isSpeaking.current && rms > 0.22) {
           stopAudioSources();
           setState('live');
           notify('Listening to you…');

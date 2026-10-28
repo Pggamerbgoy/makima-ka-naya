@@ -989,10 +989,23 @@ def create_app(
     @app.get("/api/voice/capabilities", tags=["Voice"])
     async def voice_capabilities() -> Dict[str, Any]:
         from makima.config import get_settings
+        from makima.voice.gemini_live import get_live_model, get_live_models_catalog, get_fallback_live_catalog
         configured_settings = get_settings()
-        has_server_key = bool(os.getenv("GEMINI_API_KEY") or getattr(configured_settings, "gemini_api_key", None))
+        api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        if not api_key and hasattr(configured_settings, "providers") and hasattr(configured_settings.providers, "backends"):
+            g_backend = configured_settings.providers.backends.get("gemini")
+            if g_backend:
+                api_key = getattr(g_backend, "api_key", None)
+
+        has_server_key = bool(api_key)
+        current_model = get_live_model()
+        live_catalog = await get_live_models_catalog(api_key=api_key) if has_server_key else []
+        if not live_catalog:
+            live_catalog = get_fallback_live_catalog()
+
         return {
-            "model": DEFAULT_LIVE_MODEL,
+            "model": current_model,
+            "live_models": live_catalog,
             "server_ready": has_server_key,
             "voices": ["Aoede", "Kore", "Puck", "Fenrir", "Charon"],
             "input_sample_rate_hz": 16000,

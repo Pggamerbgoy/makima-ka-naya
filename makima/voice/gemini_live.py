@@ -6,9 +6,11 @@ Zero-Hardcoding Guarantee: Dynamic credential resolution and live tool registrat
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
-from typing import Any, AsyncIterator, Dict, Optional
+import time
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 import google.genai as genai
 from google.genai import types
@@ -53,6 +55,112 @@ def sanitize_gemini_live_schema(raw: Any) -> Any:
         cleaned["type"] = "object"
 
     return cleaned
+
+
+FALLBACK_LIVE_MODELS: List[str] = [
+    "gemini-3.8-live",
+    "gemini-2.5-flash-native-audio-latest",
+    "gemini-3.1-flash-live-preview",
+    "gemini-3.8-live-extended-thinking",
+    "gemini-2.5-flash-native-audio-preview-12-2025",
+]
+
+_cached_live_catalog: Optional[List[Dict[str, Any]]] = None
+_cached_live_catalog_time: float = 0.0
+
+
+def get_fallback_live_catalog() -> List[Dict[str, Any]]:
+    """Returns curated fallback live models catalog if API is offline."""
+    return [
+        {
+            "id": "gemini-3.8-live",
+            "name": "Gemini 3.8 Live (Recommended)",
+            "description": "Native multimodal real-time voice streaming with ultra-low latency.",
+            "input_token_limit": 131072,
+            "output_token_limit": 65536,
+        },
+        {
+            "id": "gemini-2.5-flash-native-audio-latest",
+            "name": "Gemini 2.5 Flash Native Audio",
+            "description": "Fast native bidirectional audio streaming model.",
+            "input_token_limit": 131072,
+            "output_token_limit": 65536,
+        },
+        {
+            "id": "gemini-3.1-flash-live-preview",
+            "name": "Gemini 3.1 Flash Live Preview",
+            "description": "Experimental low-latency streaming preview.",
+            "input_token_limit": 131072,
+            "output_token_limit": 65536,
+        },
+        {
+            "id": "gemini-3.8-live-extended-thinking",
+            "name": "Gemini 3.8 Live Extended Thinking",
+            "description": "Live bidirectional audio with extended internal reasoning.",
+            "input_token_limit": 131072,
+            "output_token_limit": 65536,
+        },
+    ]
+
+
+async def get_live_models_catalog(
+    api_key: Optional[str] = None,
+    force_refresh: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Dynamically queries Google Gemini API models.list() and filters for models
+    that support bidirectional live audio streaming ('bidiGenerateContent').
+    Caches result for 10 minutes to avoid redundant API requests.
+    """
+    global _cached_live_catalog, _cached_live_catalog_time
+    now = time.monotonic()
+    if not force_refresh and _cached_live_catalog is not None and (now - _cached_live_catalog_time) < 600.0:
+        return _cached_live_catalog
+
+    resolved_key = (
+        api_key
+        or os.getenv("GEMINI_API_KEY")
+        or os.getenv("GOOGLE_API_KEY")
+    )
+    if not resolved_key:
+        try:
+            settings = get_settings()
+            if hasattr(settings, "providers") and hasattr(settings.providers, "backends"):
+                g_backend = settings.providers.backends.get("gemini")
+                if g_backend:
+                    resolved_key = getattr(g_backend, "api_key", None)
+        except Exception:
+            pass
+
+    if not resolved_key:
+        return get_fallback_live_catalog()
+
+    def _fetch_from_api() -> List[Dict[str, Any]]:
+        client = genai.Client(api_key=resolved_key)
+        bidi_models: List[Dict[str, Any]] = []
+        for m in client.models.list():
+            actions = getattr(m, "supported_actions", []) or []
+            if "bidiGenerateContent" in actions:
+                clean_name = m.name.replace("models/", "")
+                bidi_models.append({
+                    "id": clean_name,
+                    "name": getattr(m, "display_name", None) or clean_name,
+                    "description": getattr(m, "description", "") or "",
+                    "input_token_limit": getattr(m, "input_token_limit", 0),
+                    "output_token_limit": getattr(m, "output_token_limit", 0),
+                })
+        return bidi_models
+
+    try:
+        catalog = await asyncio.to_thread(_fetch_from_api)
+        if catalog:
+            _cached_live_catalog = catalog
+            _cached_live_catalog_time = now
+            return catalog
+    except Exception as exc:
+        logger.warning("Failed to fetch live models catalog from Gemini API: %s", exc)
+
+    return get_fallback_live_catalog()
 
 
 def get_live_model() -> str:
@@ -195,9 +303,9 @@ class GeminiLiveSession:
         realtime_input_config = types.RealtimeInputConfig(
             automatic_activity_detection=types.AutomaticActivityDetection(
                 disabled=False,
-                start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
+                start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
                 end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
-                silence_duration_ms=1200,
+                silence_duration_ms=1000,
                 prefix_padding_ms=300,
             )
         )
@@ -217,14 +325,31 @@ class GeminiLiveSession:
         )
 
     async def connect(self) -> Any:
-        """Establishes full-duplex session connection."""
+        """Establishes full-duplex session connection with auto-fallback."""
         client = self._get_client()
         config = self._build_live_config()
-        self._cm = client.aio.live.connect(model=self.model, config=config)
-        self._session = await self._cm.__aenter__()
-        self._is_active = True
-        logger.info("Connected to Gemini Live session (model: %s, voice: %s)", self.model, self.voice_name)
-        return self._session
+        try:
+            self._cm = client.aio.live.connect(model=self.model, config=config)
+            self._session = await self._cm.__aenter__()
+            self._is_active = True
+            logger.info("Connected to Gemini Live session (model: %s, voice: %s)", self.model, self.voice_name)
+            return self._session
+        except Exception as exc:
+            err_str = str(exc).lower()
+            if any(term in err_str for term in ("quota", "429", "resourceexhausted", "not found", "404")):
+                for fallback_m in FALLBACK_LIVE_MODELS:
+                    if fallback_m != self.model:
+                        logger.warning("Gemini Live model '%s' failed (%s); trying fallback '%s'...", self.model, exc, fallback_m)
+                        try:
+                            self.model = fallback_m
+                            self._cm = client.aio.live.connect(model=self.model, config=config)
+                            self._session = await self._cm.__aenter__()
+                            self._is_active = True
+                            logger.info("Connected to fallback Gemini Live session (model: %s, voice: %s)", self.model, self.voice_name)
+                            return self._session
+                        except Exception as fb_exc:
+                            logger.debug("Fallback model %s also failed: %s", fallback_m, fb_exc)
+            raise
 
     async def send_audio_chunk(self, pcm_bytes: bytes) -> None:
         """Sends raw 16kHz PCM audio frame into the live session."""
