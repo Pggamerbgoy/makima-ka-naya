@@ -13,8 +13,9 @@ import inspect
 import json
 import logging
 import re
+import sys
 import time
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from pydantic import BaseModel, Field
 
@@ -22,8 +23,14 @@ from makima.core.context import ContextCompressor
 from makima.core.guardrails import DangerousCommandError, Guardrails
 from makima.core.prompts import DEFAULT_HERMES_SYSTEM_PROMPT
 from makima.provider.adapters.base import Message, ProviderResponse, ToolCall
+from makima.tools.contracts import failure_result, normalize_tool_result
 from makima.provider.router import ParetoRouter
-from makima.tools.selection import ToolSelectionService
+from makima.tools.discovery import reset_discovery_scope, set_discovery_scope
+from makima.tools.selection import (
+    ToolSelectionService,
+    _is_live_pareto_router,
+    build_compact_tool_directory,
+)
 
 # Memory subsystems — optional, graceful degradation if not injected
 try:
@@ -50,6 +57,34 @@ except ImportError:
     SkillsLoader = None  # type: ignore
 
 logger = logging.getLogger("makima.core.engine")
+
+REASONING_MIN_MAX_TOKENS: int = 4096
+
+UNTRUSTED_EXTERNAL_DATA_TOOLS: Set[str] = {
+    "web_search",
+    "fetch_page",
+    "fetch_web_page",
+    "browser_interact",
+    "read_email",
+    "fetch_email",
+    "read_document",
+    "read_pdf",
+}
+
+
+def reconfigure_standard_streams() -> None:
+    """Ensure standard output and error streams use UTF-8 safely on Windows."""
+    import sys
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception as exc:
+                logger.debug("Failed to reconfigure %s: %s", stream_name, exc)
+
+
+reconfigure_standard_streams()
 
 
 class EngineResult(BaseModel):
@@ -99,6 +134,193 @@ class HermesAgentEngine:
         except Exception:
             return text.strip(), []
 
+    @staticmethod
+    def _get_runtime_context_block() -> str:
+        """
+        Generates dynamic runtime context (ISO-8601 timestamp, local timezone, platform,
+        and workspace path) for transient attachment to LLM messages, giving the agent
+        an authoritative clock and calendar anchor without invalidating KV-cache prefixes.
+        """
+        from datetime import datetime
+        now = datetime.now().astimezone()
+        tz_name = getattr(now.tzinfo, "key", None) or str(now.tzinfo or "UTC")
+        try:
+            from makima.tools.filesystem.safe_io import get_workspace_dir
+            ws_path = str(get_workspace_dir()).replace("\\", "/")
+        except Exception:
+            ws_path = "."
+        return (
+            f"\n\n<runtime_context>\n"
+            f"Current Time: {now.isoformat()}\n"
+            f"Timezone: {tz_name}\n"
+            f"Platform: {sys.platform}\n"
+            f"Workspace: {ws_path}\n"
+            f"</runtime_context>"
+        )
+
+    @staticmethod
+    def _sanitize_unicode(text: Optional[str]) -> str:
+        """
+        Applies Unicode NFKD normalization to convert typographic non-breaking hyphens
+        (\u2011) and related incompatible glyphs into safe ASCII/UTF-8 forms.
+        """
+        if not text:
+            return ""
+        import unicodedata
+        normalized = unicodedata.normalize("NFKD", text)
+        normalized = re.sub(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]", "-", normalized)
+        normalized = re.sub(r"[\u200b\ufeff]", "", normalized)
+        return normalized
+
+    @staticmethod
+    def _resolve_effective_max_tokens(
+        max_tokens: Optional[int],
+        model_name: Optional[str] = None,
+        enable_thinking: bool = False,
+        **kwargs: Any,
+    ) -> Optional[int]:
+        """
+        Ensures reasoning-enabled models receive an effective completion token floor of at least
+        4096 tokens when max_tokens is unspecified or set too low, preventing completion starvation.
+        """
+        is_reasoning = bool(enable_thinking) or bool(kwargs.get("enable_thinking"))
+        extra_kwargs = kwargs.get("extra_kwargs")
+        if isinstance(extra_kwargs, dict) and extra_kwargs.get("enable_thinking"):
+            is_reasoning = True
+
+        effective_model = (model_name or kwargs.get("model") or "").lower()
+        if any(term in effective_model for term in ("r1", "reason", "o1", "o3", "nemotron")):
+            is_reasoning = True
+
+        if is_reasoning:
+            if max_tokens is None or max_tokens < REASONING_MIN_MAX_TOKENS:
+                return REASONING_MIN_MAX_TOKENS
+            return max_tokens
+
+        return max_tokens
+
+    @staticmethod
+    def _extract_schema_name(schema: Dict[str, Any]) -> str:
+        """Extract canonical tool name from either OpenAI or Gemini schema dicts."""
+        fn_schema = schema.get("function") if isinstance(schema, dict) else None
+        source = fn_schema if isinstance(fn_schema, dict) else schema
+        return str(source.get("name") or "") if isinstance(source, dict) else ""
+
+    @classmethod
+    def _ensure_discover_meta_tool(
+        cls,
+        active_tools: Optional[List[Dict[str, Any]]],
+        catalog_schemas: Optional[List[Dict[str, Any]]],
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Keep `discover_tools` attached when present in `catalog_schemas` without hardcoding domain tools."""
+        if active_tools is None or not catalog_schemas:
+            return active_tools
+        discover_schema = next(
+            (s for s in catalog_schemas if isinstance(s, dict) and cls._extract_schema_name(s) == "discover_tools"),
+            None,
+        )
+        if discover_schema is None:
+            return active_tools
+        active_names = {cls._extract_schema_name(s) for s in active_tools if isinstance(s, dict)}
+        if "discover_tools" in active_names:
+            return active_tools
+        return sorted(list(active_tools) + [discover_schema], key=cls._extract_schema_name)
+
+    @classmethod
+    def _hydrate_requested_schemas(
+        cls,
+        active_tools: Optional[List[Dict[str, Any]]],
+        full_catalog: Optional[List[Dict[str, Any]]],
+        requested_names: Set[str],
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Merge omitted/discovered schemas from `full_catalog` into `active_tools` sorted stably."""
+        if not requested_names or not full_catalog:
+            return active_tools
+        known = {cls._extract_schema_name(s) for s in (active_tools or []) if isinstance(s, dict)}
+        additions = [
+            s
+            for s in full_catalog
+            if isinstance(s, dict)
+            and cls._extract_schema_name(s) in requested_names
+            and cls._extract_schema_name(s) not in known
+        ]
+        if not additions:
+            return active_tools
+        logger.info("Hydrated schemas for tools: %s", [cls._extract_schema_name(s) for s in additions])
+        return sorted(list(active_tools or []) + additions, key=cls._extract_schema_name)
+
+    @staticmethod
+    def _parse_discovery_output_names(output: Any) -> List[str]:
+        """Parse `discovered_tools` from a raw dict or serialized ToolResult string."""
+        payload = output if isinstance(output, dict) else None
+        if payload is None and isinstance(output, str) and "discovered_tools" in output:
+            try:
+                parsed = json.loads(output)
+                payload = parsed if isinstance(parsed, dict) else None
+            except Exception:
+                payload = None
+        if payload is None:
+            return []
+        data_obj = payload.get("data")
+        items = payload.get("discovered_tools") or (
+            data_obj.get("discovered_tools") if isinstance(data_obj, dict) else None
+        )
+        return [str(item) for item in items if item] if isinstance(items, (list, tuple, set)) else []
+
+    @classmethod
+    def _collect_discovered_tool_names(
+        cls,
+        tool_calls: Sequence[ToolCall],
+        ordered_outputs: Sequence[Optional[str]],
+    ) -> Set[str]:
+        """Extract `discovered_tools` returned by `discover_tools` executions."""
+        found: Set[str] = set()
+        for call, output in zip(tool_calls, ordered_outputs):
+            base_name = call.name.split(":")[-1] if ":" in call.name else call.name
+            if base_name == "discover_tools" and output:
+                found.update(cls._parse_discovery_output_names(output))
+        return found
+
+    @staticmethod
+    def _attach_transient_turn_suffixes(
+        working_messages: Sequence[Message],
+        *,
+        runtime_block: str = "",
+        directory_block: str = "",
+        browser_state_block: str = "",
+    ) -> List[Message]:
+        """Attach ephemeral per-turn context suffixes to shallow copies of messages for LLM dispatch."""
+        messages_for_llm = list(working_messages)
+        if not messages_for_llm:
+            return messages_for_llm
+        tail_idx = len(messages_for_llm) - 1
+        last_user_idx = next(
+            (idx for idx in range(tail_idx, -1, -1) if messages_for_llm[idx].role == "user"),
+            None,
+        )
+        suffix_by_idx: Dict[int, str] = {}
+        if runtime_block and messages_for_llm[tail_idx].role == "user":
+            suffix_by_idx[tail_idx] = suffix_by_idx.get(tail_idx, "") + runtime_block
+        if directory_block and last_user_idx is not None:
+            suffix_by_idx[last_user_idx] = suffix_by_idx.get(last_user_idx, "") + directory_block
+        if browser_state_block:
+            suffix_by_idx[tail_idx] = suffix_by_idx.get(tail_idx, "") + browser_state_block
+
+        for idx, suffix in suffix_by_idx.items():
+            if not suffix:
+                continue
+            msg = messages_for_llm[idx]
+            messages_for_llm[idx] = Message(
+                role=msg.role,
+                content=(msg.content or "") + suffix,
+                name=getattr(msg, "name", None),
+                tool_call_id=getattr(msg, "tool_call_id", None),
+                tool_calls=getattr(msg, "tool_calls", None),
+                reasoning_content=getattr(msg, "reasoning_content", None),
+                thought_parts=getattr(msg, "thought_parts", None),
+            )
+        return messages_for_llm
+
     def __init__(
         self,
         router: Optional[ParetoRouter] = None,
@@ -112,11 +334,15 @@ class HermesAgentEngine:
         state_memory: Optional[Any] = None,
         memory_top_k: int = 5,
         preference_learner: Optional[Any] = None,
-        enable_implicit_learning: bool = True,
+        enable_implicit_learning: bool = False,
         # Skills & Telemetry subsystems — optional
         skills_loader: Optional[Any] = None,
         telemetry: Optional[Any] = None,
         tool_selector: Optional[Any] = None,
+        core_store: Optional[Any] = None,
+        memory_retriever: Optional[Any] = None,
+        sleep_consolidator: Optional[Any] = None,
+        memory_idle_seconds: int = 60,
     ):
         self.router = router or ParetoRouter()
         self.compressor = compressor or ContextCompressor()
@@ -128,10 +354,20 @@ class HermesAgentEngine:
         self.episodic_memory = episodic_memory
         self.vector_search = vector_search
         self.state_memory = state_memory
+        self.core_store = core_store
+        self.memory_retriever = memory_retriever
+        self.sleep_consolidator = sleep_consolidator
+        self.memory_idle_seconds = max(1, int(memory_idle_seconds))
+        self._memory_idle_events: Dict[str, asyncio.Event] = {}
+        self._memory_idle_workers: Dict[str, asyncio.Task] = {}
         self.memory_top_k = memory_top_k
         self.enable_implicit_learning = enable_implicit_learning
 
-        if preference_learner is not None:
+        if core_store is not None:
+            # Consolidation owns persistent writes for this runtime; do not let
+            # the legacy learner mutate generated Markdown views directly.
+            self.preference_learner = None
+        elif preference_learner is not None:
             self.preference_learner = preference_learner
         elif enable_implicit_learning and self.state_memory is not None and ImplicitPreferenceLearner is not None:
             self.preference_learner = ImplicitPreferenceLearner(
@@ -148,6 +384,21 @@ class HermesAgentEngine:
 
         # Background task registry — strong references prevent GC mid-execution
         self._background_tasks: Set[asyncio.Task] = set()
+
+    def create_background_task(self, coro: Any, name: Optional[str] = None) -> asyncio.Task:
+        """Schedules a coroutine as a background task, holding a strong reference to prevent GC."""
+        task = asyncio.create_task(coro, name=name)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
+    async def wait_background_tasks(self, timeout: Optional[float] = None) -> None:
+        """Awaits all currently tracked active background tasks."""
+        if not self._background_tasks:
+            return
+        tasks = [t for t in list(self._background_tasks) if not t.done()]
+        if tasks:
+            await asyncio.wait(tasks, timeout=timeout)
 
     @property
     def episodic(self) -> Optional[Any]:
@@ -316,35 +567,109 @@ class HermesAgentEngine:
             return ""
         return re.sub(r"\[Executed Tools in Turn:.*?\]", "", text, flags=re.DOTALL).strip()
 
+    @classmethod
+    def _resolve_allowed_tool_name(cls, raw_name: str, allowed: Set[str]) -> Optional[str]:
+        """Resolves tool names across casing, namespace prefixes, and canonical aliases."""
+        if not raw_name or not allowed:
+            return None
+        # 1. Direct exact match
+        if raw_name in allowed:
+            return raw_name
+        # 2. Case-insensitive exact match on full raw_name (takes precedence over prefix-stripped match)
+        lower_map = {n.lower(): n for n in allowed}
+        if raw_name.lower() in lower_map:
+            return lower_map[raw_name.lower()]
+        # 3. Strip namespace prefix (e.g. default_api:Launch_App -> Launch_App)
+        unprefixed = raw_name.split(":")[-1] if ":" in raw_name else raw_name
+        if unprefixed in allowed:
+            return unprefixed
+        if unprefixed.lower() in lower_map:
+            return lower_map[unprefixed.lower()]
+        # 4. Canonical alias resolution
+        try:
+            from makima.tools.registry import CANONICAL_TOOL_ALIASES
+            alias_target = (
+                CANONICAL_TOOL_ALIASES.get(raw_name)
+                or CANONICAL_TOOL_ALIASES.get(raw_name.lower())
+                or CANONICAL_TOOL_ALIASES.get(unprefixed)
+                or CANONICAL_TOOL_ALIASES.get(unprefixed.lower())
+            )
+            if alias_target and alias_target in allowed:
+                return alias_target
+            if alias_target and alias_target.lower() in lower_map:
+                return lower_map[alias_target.lower()]
+        except Exception:
+            pass
+        return None
+
+    _resolve_tool_name_against_allowed = _resolve_allowed_tool_name
+
     async def _execute_tool_call(
         self,
         call: ToolCall,
         tool_executor: Optional[Callable[..., Any]],
         allowed_tool_names: Optional[Set[str]] = None,
+        structured_result: bool = False,
+        idempotency_key: Optional[str] = None,
+        staged_for_next_turn: bool = False,
     ) -> str:
         """
         Validates safety guardrails and dispatches an individual tool call.
         Implements resilient error formatting to allow agent self-correction.
         """
         # A structured call may execute only when its schema was exposed this turn.
-        actual_name = call.name.split(":")[-1] if ":" in call.name else call.name
         if allowed_tool_names is not None:
-            if call.name not in allowed_tool_names and actual_name in allowed_tool_names:
-                call.name = actual_name
-            elif call.name not in allowed_tool_names:
-                logger.warning("Rejected tool call not present in the active schema set: %s", call.name)
-                return f"[TOOL_NOT_AVAILABLE: {call.name}] The tool was not exposed for this turn; choose an available tool."
+            resolved_tool_name = self._resolve_tool_name_against_allowed(call.name, allowed_tool_names)
+            if resolved_tool_name is not None:
+                call.name = resolved_tool_name
+            else:
+                logger.warning(
+                    "Rejected tool call not present in the active schema set: %s (staged=%s)",
+                    call.name,
+                    staged_for_next_turn,
+                )
+                unavailable_msg = (
+                    "The tool schema was not loaded on this turn, so its full schema has been staged for your very next turn "
+                    "— retry calling this tool on the next turn (or compose with currently loaded tools)."
+                    if staged_for_next_turn
+                    else "The tool was not exposed for this turn; choose an available tool."
+                )
+                result = failure_result(
+                    call.name,
+                    status="unavailable",
+                    message=unavailable_msg,
+                    error_code="TOOL_NOT_AVAILABLE",
+                    retryable=staged_for_next_turn,
+                    legacy_prefix=f"[TOOL_NOT_AVAILABLE: {call.name}]",
+                )
+                return result.to_model_text(legacy_prefix=result.message) if structured_result else result.message
 
         # 1. Guardrail safety check (e.g. dangerous terminal / SQL commands)
         try:
             self.guardrails.validate_tool_call(call.name, call.arguments)
         except DangerousCommandError as dce:
             logger.warning(f"Guardrail intercepted dangerous tool execution for '{call.name}': {dce}")
-            return f"[GUARDRAIL_BLOCKED: {call.name}] {dce}"
+            result = failure_result(
+                call.name,
+                status="blocked",
+                message=str(dce),
+                error_code="GUARDRAIL_BLOCKED",
+                retryable=False,
+                legacy_prefix=f"[GUARDRAIL_BLOCKED: {call.name}]",
+            )
+            return result.to_model_text(legacy_prefix=result.message) if structured_result else result.message
 
         # 2. Verify tool executor availability
         if tool_executor is None:
-            return f"[TOOL_FAILED: {call.name}] No tool executor available to handle this tool."
+            result = failure_result(
+                call.name,
+                status="unavailable",
+                message="No tool executor available to handle this tool.",
+                error_code="EXECUTOR_UNAVAILABLE",
+                retryable=True,
+                legacy_prefix=f"[TOOL_FAILED: {call.name}]",
+            )
+            return result.to_model_text(legacy_prefix=result.message) if structured_result else result.message
 
         # 3. Execute tool call safely with timeout protection
         t0 = time.monotonic()
@@ -358,33 +683,75 @@ class HermesAgentEngine:
 
         try:
             async def _run_tool():
-                if inspect.iscoroutinefunction(tool_executor):
-                    return await tool_executor(call.name, call.arguments)
-                else:
-                    res = tool_executor(call.name, call.arguments)
-                    if inspect.isawaitable(res):
-                        return await res
-                    return res
+                try:
+                    executor_params = inspect.signature(tool_executor).parameters
+                    supports_idempotency = "idempotency_key" in executor_params or any(
+                        parameter.kind == inspect.Parameter.VAR_KEYWORD
+                        for parameter in executor_params.values()
+                    )
+                except (TypeError, ValueError):
+                    supports_idempotency = False
+                kwargs = {"idempotency_key": idempotency_key} if supports_idempotency and idempotency_key else {}
+                res = tool_executor(call.name, call.arguments, **kwargs)
+                return await res if inspect.isawaitable(res) else res
 
             raw_result = await asyncio.wait_for(_run_tool(), timeout=timeout_s)
 
             # Format tool result
-            if isinstance(raw_result, (dict, list)):
-                result_str = json.dumps(raw_result, ensure_ascii=False)
-            else:
-                result_str = str(raw_result)
+            normalized_result = normalize_tool_result(call.name, raw_result)
+            result_str = (
+                normalized_result.to_model_text()
+                if structured_result and isinstance(raw_result, (dict, list))
+                else (json.dumps(raw_result, ensure_ascii=False) if isinstance(raw_result, (dict, list)) else str(raw_result))
+            )
 
             lat_ms = (time.monotonic() - t0) * 1000.0
             if self.telemetry:
-                self.telemetry.emit_sync("tool.execute", {"tool": call.name, "latency_ms": round(lat_ms, 2)})
+                self.telemetry.emit_sync(
+                    "tool.execute",
+                    {
+                        "tool": call.name,
+                        "latency_ms": round(lat_ms, 2),
+                        "result_status": normalized_result.status,
+                        "success": normalized_result.success,
+                        "retryable": normalized_result.retryable,
+                    },
+                )
 
         except Exception as e:
             lat_ms = (time.monotonic() - t0) * 1000.0
             logger.error(f"Error executing tool '{call.name}': {e}", exc_info=True)
             if self.telemetry:
-                self.telemetry.emit_sync("tool.error", {"tool": call.name, "error": str(e), "latency_ms": round(lat_ms, 2)})
+                self.telemetry.emit_sync(
+                    "tool.error",
+                    {
+                        "tool": call.name,
+                        "error": self.guardrails.filter_secrets(str(e)),
+                        "latency_ms": round(lat_ms, 2),
+                        "retryable": isinstance(e, (TimeoutError, asyncio.TimeoutError, ConnectionError)),
+                    },
+                )
             # Self-healing signal conforming to Master Plan spec: [TOOL_FAILED: name]
-            result_str = f"[TOOL_FAILED: {call.name}] {type(e).__name__}: {str(e)}"
+            timed_out = isinstance(e, (TimeoutError, asyncio.TimeoutError))
+            normalized_result = failure_result(
+                call.name,
+                status="outcome_unknown" if timed_out else "failed",
+                message=(
+                    "Execution timed out; the action may have completed. Check the current state before retrying."
+                    if timed_out else f"{type(e).__name__}: {str(e)}"
+                ),
+                error_code="TOOL_OUTCOME_UNKNOWN" if timed_out else type(e).__name__.upper(),
+                retryable=isinstance(e, ConnectionError),
+                legacy_prefix=(
+                    f"[TOOL_OUTCOME_UNKNOWN: {call.name}]"
+                    if timed_out else f"[TOOL_FAILED: {call.name}]"
+                ),
+            )
+            result_str = (
+                normalized_result.to_model_text(legacy_prefix=normalized_result.message)
+                if structured_result
+                else normalized_result.message
+            )
 
         # 4. Cap oversized tool output dynamically with head/tail preservation (F1.3)
         max_tool_chars = 16000
@@ -405,7 +772,14 @@ class HermesAgentEngine:
             )
 
         # 5. Redact potential secret leaks from tool output before feeding back to model
-        return self.guardrails.filter_secrets(result_str)
+        filtered = self.guardrails.filter_secrets(result_str)
+
+        # 6. Untrusted external data fencing
+        actual_name = call.name.split(":")[-1] if ":" in call.name else call.name
+        if actual_name in UNTRUSTED_EXTERNAL_DATA_TOOLS and not filtered.startswith("[TOOL_FAILED:"):
+            return f'<external_untrusted_data source="{actual_name}">\n{filtered}\n</external_untrusted_data>'
+
+        return filtered
 
     def _sanitize_degenerate_post_tool_greeting(
         self,
@@ -465,49 +839,67 @@ class HermesAgentEngine:
 
     async def _build_memory_context(self, prompt: str, session_id: Optional[str]) -> str:
         """
-        Builds a memory context block to prepend to the system prompt.
-        Pulls from StateMemory (user facts) and VectorSearchEngine (semantic recall).
-        Conversation turns are hydrated directly into working_messages to prevent prompt duplication.
-        Returns empty string if session_id is not set or no memory subsystems are configured.
+        Injects only stable, bounded core blocks. Historical recall stays callable
+        through search_memory and is not re-ranked into every turn's prompt.
         """
-        if not session_id:
-            return ""
-
-        parts: List[str] = []
-
-        # 1. StateMemory — inject MEMORY.md and USER.md facts
+        if self.core_store is not None:
+            try:
+                return await self.core_store.format_prompt_injection()
+            except Exception as e:
+                logger.debug("Core memory injection skipped: %s", e)
         if self.state_memory is not None:
             try:
-                facts = await asyncio.to_thread(self.state_memory.format_prompt_injection)
-                if facts and facts.strip():
-                    parts.append(facts.strip())
+                return await asyncio.to_thread(self.state_memory.format_prompt_injection)
             except Exception as e:
-                logger.debug(f"StateMemory injection skipped: {e}")
+                logger.debug("State memory injection skipped: %s", e)
+        return ""
 
-        # 2. VectorSearch — semantic recall of relevant past turns
-        if self.vector_search is not None and prompt:
+    def _schedule_memory_consolidation(self, session_id: str) -> None:
+        """Start or reset one idle-debounce worker for this session."""
+        if self.sleep_consolidator is None or not session_id:
+            return
+        event = self._memory_idle_events.setdefault(session_id, asyncio.Event())
+        event.set()
+        worker = self._memory_idle_workers.get(session_id)
+        if worker is None or worker.done():
+            task = self.create_background_task(
+                self._memory_idle_worker(session_id, event),
+                name=f"memory-idle-{session_id[:32]}",
+            )
+            self._memory_idle_workers[session_id] = task
+            task.add_done_callback(lambda done, sid=session_id: self._clear_memory_idle_worker(sid, done))
+
+    def _clear_memory_idle_worker(self, session_id: str, task: asyncio.Task) -> None:
+        if self._memory_idle_workers.get(session_id) is task:
+            self._memory_idle_workers.pop(session_id, None)
+
+    async def _memory_idle_worker(self, session_id: str, event: asyncio.Event) -> None:
+        while True:
+            event.clear()
             try:
-                hits = await self.vector_search.search(prompt)
-                if hits:
-                    recall_lines = []
-                    for h in hits:
-                        text = h.get("content") or h.get("text") or ""
-                        doc_id = h.get("doc_id", "doc")
-                        dist = h.get("distance")
-                        if dist is not None:
-                            recall_lines.append(f"- [{doc_id}] {text[:200]} (distance={dist:.2f})")
-                        else:
-                            recall_lines.append(f"- [{doc_id}] {text[:200]}")
-                    if recall_lines:
-                        parts.append("## Relevant Memory\n" + "\n".join(recall_lines))
-            except Exception as e:
-                logger.debug(f"VectorSearch recall skipped: {e}")
+                await asyncio.wait_for(event.wait(), timeout=self.memory_idle_seconds)
+                continue
+            except asyncio.TimeoutError:
+                if event.is_set():
+                    continue
+            try:
+                await self.sleep_consolidator.consolidate_session(session_id)
+            except Exception:
+                logger.exception("Idle memory consolidation failed for session %s", session_id)
+            if event.is_set():
+                continue
+            return
 
-        if not parts:
-            return ""
-
-        inner = "\n\n".join(parts)
-        return f"<memory>\n{inner}\n</memory>"
+    async def stop_memory_consolidation(self) -> None:
+        """Cancel debounce workers during orderly runtime shutdown."""
+        tasks = list(self._memory_idle_workers.values())
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._memory_idle_workers.clear()
+        self._memory_idle_events.clear()
 
     async def _build_skills_context(self, prompt: str) -> str:
         """
@@ -548,8 +940,8 @@ class HermesAgentEngine:
         execution_meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
-        Stores conversation turns in EpisodicMemory as a background fire-and-forget task,
-        and auto-indexes non-empty turns into VectorSearchEngine for semantic recall.
+        Stores raw conversation turns in EpisodicMemory, then schedules idle
+        consolidation. Only generated episode digests and durable facts are embedded.
         Only called when episodic_memory is configured. Errors are caught and logged.
         """
         if self.episodic_memory is None:
@@ -574,7 +966,7 @@ class HermesAgentEngine:
                         msg_meta.setdefault("tool_calls_count", len(msg.tool_calls or []))
                         msg_meta.setdefault("model_used", getattr(self, "model", getattr(self.router, "default_model", "hermes-agent")))
                         msg_meta.setdefault("latency_ms", 0.0)
-                stored_turn_id = await self.episodic_memory.store_turn(
+                await self.episodic_memory.store_turn(
                     session_id=session_id,
                     turn_index=None,
                     role=msg.role,
@@ -582,17 +974,7 @@ class HermesAgentEngine:
                     tool_calls=tool_calls_data,
                     metadata=msg_meta if msg_meta else None,
                 )
-                # Auto-index turn into VectorSearchEngine (Step 21)
-                if self.vector_search is not None and msg.content and len(msg.content.strip()) > 5:
-                    doc_id = f"{session_id}:{stored_turn_id}:{msg.role}"
-                    try:
-                        await self.vector_search.add_document(
-                            doc_id=doc_id,
-                            text=f"[{msg.role}] {msg.content}",
-                            metadata={"session_id": session_id, "turn": stored_turn_id, "role": msg.role},
-                        )
-                    except Exception as ve:
-                        logger.debug(f"VectorSearch auto-indexing skipped for {doc_id}: {ve}")
+            self._schedule_memory_consolidation(session_id)
         except Exception as e:
             logger.warning(f"EpisodicMemory persistence failed for session '{session_id}': {e}")
 
@@ -634,6 +1016,7 @@ class HermesAgentEngine:
         session_id: Optional[str] = None,
         tool_tags: Optional[List[str]] = None,
         thinking_mode: Optional[str] = "on",
+        **kwargs: Any,
     ) -> EngineResult:
         """
         Runs the autonomous Hermes execution while-loop.
@@ -673,6 +1056,13 @@ class HermesAgentEngine:
         else:
             enable_thinking = False
 
+        effective_max_tokens = self._resolve_effective_max_tokens(
+            max_tokens,
+            model_name=preferred_backend,
+            enable_thinking=enable_thinking,
+            **kwargs,
+        )
+
         # Telemetry: emit run_start
         if self.telemetry:
             self.telemetry.emit_sync(
@@ -688,7 +1078,7 @@ class HermesAgentEngine:
         }
         mem_coro = (
             self._build_memory_context(query_for_memory if not is_trivial_greeting else "", session_id)
-            if (self.state_memory is not None or self.vector_search is not None)
+            if (self.core_store is not None or self.state_memory is not None)
             else asyncio.sleep(0, result="")
         )
         skills_coro = (
@@ -740,7 +1130,21 @@ class HermesAgentEngine:
                     except Exception as exc:
                         logger.debug("Full schema catalogue unavailable; recovery will use primary schemas: %s", exc)
                 if effective_executor is None and hasattr(tools, "execute"):
-                    effective_executor = tools.execute
+                    try:
+                        from makima.tools.selection import ToolExecutionGateway
+                        from makima.tools.registry import ToolRegistry
+                        if isinstance(tools, ToolExecutionGateway):
+                            effective_executor = tools.execute
+                        elif isinstance(tools, ToolRegistry):
+                            effective_executor = ToolExecutionGateway(
+                                tools,
+                                approval_policy="fail_closed",
+                                telemetry=self.telemetry,
+                            ).execute
+                        else:
+                            effective_executor = tools.execute
+                    except Exception:
+                        effective_executor = tools.execute
 
                 if hasattr(tools, "list_tools") and callable(tools.list_tools):
                     try:
@@ -898,6 +1302,25 @@ class HermesAgentEngine:
         signature_history: List[str] = []
         force_synthesis_next_turn = False
         pending_tool_schemas_next_turn: Set[str] = set()
+        discovered_tool_names: Set[str] = set()
+        exposed_tool_names: Set[str] = set()
+
+        # Warm the disk-cached synthetic intent index lazily once per changed tool signature
+        # when a real live router is available (non-blocking background task).
+        if (
+            all_tool_catalog_schemas
+            and _is_live_pareto_router(self.router)
+            and hasattr(self.tool_selector, "ensure_synthetic_index")
+        ):
+            self.create_background_task(
+                self.tool_selector.ensure_synthetic_index(
+                    all_tool_catalog_schemas,
+                    self.router,
+                    tool_metadata=tool_metadata,
+                    preferred_backend=preferred_backend,
+                ),
+                name="synthetic_tool_index_warmup",
+            )
 
         # Hermes Autonomous While-Loop
         while turn < limit_turns:
@@ -948,68 +1371,96 @@ class HermesAgentEngine:
                     max_tokens=turn1_context_limit,
                 )
 
-            # 2. Query provider along Pareto frontier with automatic failover
+            # 2. Semantic selection + persistent discovery meta-tool & hydrated schemas
             active_tools_for_turn = tool_catalog_schemas
             if active_tools_for_turn:
-                selection_context = self._tool_selection_context(prompt, working_messages)
+                # Adaptive per-turn retrieval: Turn 1 anchors on the user prompt; Turn 2+ prioritizes
+                # any explicit next-step intent stated by the assistant before the prompt tail so tool
+                # phase shifts (e.g. scrape -> write_file) stay inside the 128-token embedding window.
+                if turn == 1:
+                    selection_query = prompt
+                else:
+                    _last_asst = next(
+                        (m for m in reversed(working_messages) if m.role == "assistant"), None
+                    )
+                    _last_text = str((_last_asst.content or "") if _last_asst else "").strip()[:300]
+                    _original_tail = str(prompt or "").strip()[:260]
+                    if _last_text:
+                        selection_query = f"{_last_text} | Original task: {_original_tail}"
+                    else:
+                        selection_query = prompt
+
+                selection_context = self._tool_selection_context(selection_query, working_messages)
+                select_kwargs: Dict[str, Any] = {"tool_metadata": tool_metadata}
+                try:
+                    select_params = inspect.signature(self.tool_selector.select_schemas).parameters
+                except (TypeError, ValueError):
+                    select_params = {}
+                if "router" in select_params and turn == 1:
+                    select_kwargs["router"] = self.router
+                if "preferred_backend" in select_params and preferred_backend:
+                    select_kwargs["preferred_backend"] = preferred_backend
+
                 active_tools_for_turn = await self.tool_selector.select_schemas(
                     tool_catalog_schemas,
                     selection_context,
-                    tool_metadata=tool_metadata,
+                    **select_kwargs,
+                )
+                active_tools_for_turn = self._ensure_discover_meta_tool(
+                    active_tools_for_turn, tool_catalog_schemas
                 )
 
-            # Recover only the specific hidden or fallback tools requested/needed.
-            # Re-sending the entire ~68-tool catalogue for one missed tool would
-            # waste tokens and make unrelated tool calls more likely.
-            if pending_tool_schemas_next_turn:
-                def _schema_name(schema: Dict[str, Any]) -> str:
-                    function_schema = schema.get("function")
-                    name = (
-                        function_schema.get("name")
-                        if isinstance(function_schema, dict)
-                        else schema.get("name")
+                if self.telemetry:
+                    self.telemetry.emit_sync(
+                        "tool.selection",
+                        {
+                            "candidate_count": len(tool_catalog_schemas),
+                            "selected_count": len(active_tools_for_turn or []),
+                            "candidate_tools": [self._extract_schema_name(s) for s in (active_tools_for_turn or [])],
+                        },
                     )
-                    return str(name or "")
 
-                known_active_names = {
-                    _schema_name(schema)
-                    for schema in (active_tools_for_turn or [])
-                    if isinstance(schema, dict)
-                }
-                recovery_schemas = [
-                    schema
-                    for schema in (all_tool_catalog_schemas or tool_catalog_schemas or [])
-                    if isinstance(schema, dict)
-                    and _schema_name(schema) in pending_tool_schemas_next_turn
-                    and _schema_name(schema) not in known_active_names
-                ]
-                if recovery_schemas:
-                    active_tools_for_turn = list(active_tools_for_turn or []) + recovery_schemas
-                    active_tools_for_turn.sort(key=_schema_name)
-                    logger.info(
-                        "Added targeted recovery schemas for tools: %s",
-                        [_schema_name(schema) for schema in recovery_schemas],
-                    )
+            # Hydrate tools requested explicitly via discover_tools (persists for the entire run),
+            # tools already exposed on earlier turns (preventing mid-run schema eviction),
+            # plus single-turn hidden/fallback recovery tools.
+            hydrate_names = (
+                discovered_tool_names
+                | exposed_tool_names
+                | pending_tool_schemas_next_turn
+            )
+            if hydrate_names:
+                active_tools_for_turn = self._hydrate_requested_schemas(
+                    active_tools_for_turn,
+                    all_tool_catalog_schemas or tool_catalog_schemas,
+                    hydrate_names,
+                )
                 pending_tool_schemas_next_turn.clear()
 
+            if active_tools_for_turn:
+                for _schema in active_tools_for_turn:
+                    _schema_name = self._extract_schema_name(_schema)
+                    if _schema_name:
+                        exposed_tool_names.add(_schema_name)
+
+            # Build compact auto-generated directory ONLY when tools were filtered out and discover_tools is exposed.
+            tool_directory_block = ""
+            full_catalog = all_tool_catalog_schemas or tool_catalog_schemas or []
+            if active_tools_for_turn is not None and len(active_tools_for_turn) < len(full_catalog):
+                if any(self._extract_schema_name(s) == "discover_tools" for s in active_tools_for_turn if isinstance(s, dict)):
+                    directory_text = build_compact_tool_directory(full_catalog, tool_metadata=tool_metadata)
+                    if directory_text:
+                        tool_directory_block = f"\n\n<available_tool_directory>\n{directory_text}\n</available_tool_directory>"
+
             # When active tools are provided to the model, strictly clamp temperature
-            # to 0.0 to guarantee deterministic tool selection and exact parameter formatting,
-            # eliminating random token sampling drift. For pure conversational turns (no tools),
-            # respect the requested temperature.
+            # to 0.0 to guarantee deterministic tool selection and exact parameter formatting.
             turn_temperature = 0.0 if active_tools_for_turn else temperature
 
-            # Transiently attach active_browser_state to the very last message for KV-cache preservation
-            # (keeps permanent working_messages history untainted and system prompt prefix 100% static)
-            messages_for_llm = list(working_messages)
-            if browser_state_block and messages_for_llm:
-                last_m = messages_for_llm[-1]
-                messages_for_llm[-1] = Message(
-                    role=last_m.role,
-                    content=(last_m.content or "") + browser_state_block,
-                    name=getattr(last_m, "name", None),
-                    tool_call_id=getattr(last_m, "tool_call_id", None),
-                    tool_calls=getattr(last_m, "tool_calls", None),
-                )
+            messages_for_llm = self._attach_transient_turn_suffixes(
+                working_messages,
+                runtime_block=self._get_runtime_context_block(),
+                directory_block=tool_directory_block,
+                browser_state_block=browser_state_block,
+            )
 
             router_kwargs: Dict[str, Any] = {
                 "task": active_task,
@@ -1017,7 +1468,7 @@ class HermesAgentEngine:
                 "system_prompt": turn_system_prompt,
                 "tools": active_tools_for_turn,
                 "temperature": turn_temperature,
-                "max_tokens": max_tokens,
+                "max_tokens": effective_max_tokens,
             }
             if force_synthesis_next_turn:
                 active_tools_for_turn = None
@@ -1050,6 +1501,8 @@ class HermesAgentEngine:
             assistant_msg = Message(
                 role="assistant",
                 content=response.content,
+                reasoning_content=getattr(response, "reasoning_content", None),
+                thought_parts=getattr(response, "thought_parts", None),
                 tool_calls=response.tool_calls if response.tool_calls else None,
             )
             working_messages.append(assistant_msg)
@@ -1092,6 +1545,7 @@ class HermesAgentEngine:
                 clean_content = self._sanitize_degenerate_post_tool_greeting(
                     clean_content, working_messages, total_tool_calls
                 )
+                clean_content = self._sanitize_unicode(clean_content)
                 assistant_msg.content = clean_content
 
                 result = EngineResult(
@@ -1115,23 +1569,21 @@ class HermesAgentEngine:
                         "model_used": last_model_used,
                         "latency_ms": elapsed_ms,
                     }
-                    task_ref = asyncio.create_task(
+                    self.create_background_task(
                         self._persist_turns_background(
                             session_id, new_msgs, messages_before, execution_meta=exec_meta
-                        )
+                        ),
+                        name="persist_turns",
                     )
-                    self._background_tasks.add(task_ref)
-                    task_ref.add_done_callback(self._background_tasks.discard)
 
                 # Fire-and-forget: learn implicit user preferences post-turn
                 if self.preference_learner is not None:
                     latest_user = next((m.content for m in reversed(working_messages) if m.role == "user"), None)
                     if latest_user:
-                        pref_task = asyncio.create_task(
-                            self._learn_preferences_background(latest_user, sanitized_content)
+                        self.create_background_task(
+                            self._learn_preferences_background(latest_user, sanitized_content),
+                            name="learn_preferences",
                         )
-                        self._background_tasks.add(pref_task)
-                        pref_task.add_done_callback(self._background_tasks.discard)
 
                 if self.telemetry:
                     self.telemetry.emit_sync(
@@ -1183,41 +1635,32 @@ class HermesAgentEngine:
                 return False
 
             # Strict per-turn allowlist: if no schemas were exposed, no tool call is executable.
-            active_tool_names: Set[str] = set()
-            for schema in active_tools_for_turn or []:
-                if not isinstance(schema, dict):
-                    continue
-                function_schema = schema.get("function")
-                candidate_name = (
-                    function_schema.get("name")
-                    if isinstance(function_schema, dict)
-                    else schema.get("name")
-                )
-                if candidate_name:
-                    active_tool_names.add(str(candidate_name))
+            active_tool_names: Set[str] = {
+                candidate_name
+                for schema in (active_tools_for_turn or [])
+                if (candidate_name := self._extract_schema_name(schema))
+            }
+
+            def _tool_idempotency_key(call: ToolCall) -> Optional[str]:
+                if not session_id or not call.id:
+                    return None
+                return f"{session_id}:{call.id}"
 
             def _canonical_tool_name(name: str) -> str:
                 return name.split(":")[-1] if ":" in name else name
 
-            full_catalog_names: Set[str] = set()
-            for schema in all_tool_catalog_schemas or tool_catalog_schemas or []:
-                if not isinstance(schema, dict):
-                    continue
-                function_schema = schema.get("function")
-                candidate_name = (
-                    function_schema.get("name")
-                    if isinstance(function_schema, dict)
-                    else schema.get("name")
-                )
-                if candidate_name:
-                    full_catalog_names.add(str(candidate_name))
+            full_catalog_names: Set[str] = {
+                candidate_name
+                for schema in (all_tool_catalog_schemas or tool_catalog_schemas or [])
+                if (candidate_name := self._extract_schema_name(schema))
+            }
 
             hidden_registered_calls = {
-                _canonical_tool_name(call.name)
+                self._resolve_tool_name_against_allowed(call.name, full_catalog_names) or _canonical_tool_name(call.name)
                 for call in response.tool_calls
                 if active_tools_for_turn is not None
-                and _canonical_tool_name(call.name) in full_catalog_names
-                and _canonical_tool_name(call.name) not in active_tool_names
+                and self._resolve_tool_name_against_allowed(call.name, active_tool_names) is None
+                and self._resolve_tool_name_against_allowed(call.name, full_catalog_names) is not None
             }
             if hidden_registered_calls:
                 pending_tool_schemas_next_turn.update(hidden_registered_calls)
@@ -1226,6 +1669,13 @@ class HermesAgentEngine:
                     "The calls are blocked for this turn; only those tool schemas will be added next turn.",
                     sorted(hidden_registered_calls),
                 )
+
+            # Canonicalize tool call names early against active allowed tools so parallel-safety check
+            # and downstream execution receive the canonical registered name
+            for call in response.tool_calls:
+                resolved_active = self._resolve_tool_name_against_allowed(call.name, active_tool_names)
+                if resolved_active:
+                    call.name = resolved_active
 
             batches: List[Tuple[bool, List[Tuple[int, ToolCall]]]] = []
             curr_items: List[Tuple[int, ToolCall]] = []
@@ -1247,33 +1697,69 @@ class HermesAgentEngine:
 
             ordered_outputs: List[Optional[str]] = [None] * len(response.tool_calls)
 
-            for is_safe, batch in batches:
-                if is_safe and len(batch) > 1:
-                    names_log = [c.name for _, c in batch]
-                    logger.debug(f"Executing {len(batch)} parallel-safe tool calls concurrently: {names_log}")
-                    async def _execute_parallel_limited(tool_call: ToolCall) -> str:
-                        async with parallel_semaphore:
-                            return await self._execute_tool_call(
-                                tool_call,
+            discovery_scope_token = set_discovery_scope(
+                all_tool_catalog_schemas or tool_catalog_schemas,
+                tool_metadata,
+                self.tool_selector,
+            )
+            def _is_staged_next_turn(tc: ToolCall) -> bool:
+                if not hidden_registered_calls:
+                    return False
+                resolved_full = (
+                    self._resolve_tool_name_against_allowed(tc.name, full_catalog_names)
+                    or _canonical_tool_name(tc.name)
+                )
+                return resolved_full in hidden_registered_calls
+
+            try:
+                for is_safe, batch in batches:
+                    if is_safe and len(batch) > 1:
+                        names_log = [c.name for _, c in batch]
+                        logger.debug(f"Executing {len(batch)} parallel-safe tool calls concurrently: {names_log}")
+                        async def _execute_parallel_limited(tool_call: ToolCall) -> str:
+                            async with parallel_semaphore:
+                                return await self._execute_tool_call(
+                                    tool_call,
+                                    effective_executor,
+                                    allowed_tool_names=active_tool_names,
+                                    structured_result=True,
+                                    idempotency_key=_tool_idempotency_key(tool_call),
+                                    staged_for_next_turn=_is_staged_next_turn(tool_call),
+                                )
+
+                        tasks = [_execute_parallel_limited(c) for _, c in batch]
+                        batch_results = await asyncio.gather(*tasks, return_exceptions=True)
+                        for (orig_idx, c), res in zip(batch, batch_results):
+                            total_tool_calls += 1
+                            if isinstance(res, Exception):
+                                output_str = f"[TOOL_FAILED: {c.name}] {type(res).__name__}: {str(res)}"
+                            else:
+                                output_str = str(res)
+                            ordered_outputs[orig_idx] = output_str
+                    else:
+                        for orig_idx, c in batch:
+                            total_tool_calls += 1
+                            logger.debug(f"Executing tool call sequentially: {c.name} (id={c.id})")
+                            tool_output = await self._execute_tool_call(
+                                c,
                                 effective_executor,
                                 allowed_tool_names=active_tool_names,
+                                structured_result=True,
+                                idempotency_key=_tool_idempotency_key(c),
+                                staged_for_next_turn=_is_staged_next_turn(c),
                             )
+                            ordered_outputs[orig_idx] = tool_output
+            finally:
+                reset_discovery_scope(discovery_scope_token)
 
-                    tasks = [_execute_parallel_limited(c) for _, c in batch]
-                    batch_results = await asyncio.gather(*tasks, return_exceptions=True)
-                    for (orig_idx, c), res in zip(batch, batch_results):
-                        total_tool_calls += 1
-                        if isinstance(res, Exception):
-                            output_str = f"[TOOL_FAILED: {c.name}] {type(res).__name__}: {str(res)}"
-                        else:
-                            output_str = str(res)
-                        ordered_outputs[orig_idx] = output_str
-                else:
-                    for orig_idx, c in batch:
-                        total_tool_calls += 1
-                        logger.debug(f"Executing tool call sequentially: {c.name} (id={c.id})")
-                        tool_output = await self._execute_tool_call(c, effective_executor, allowed_tool_names=active_tool_names)
-                        ordered_outputs[orig_idx] = tool_output
+            newly_discovered = self._collect_discovered_tool_names(response.tool_calls, ordered_outputs)
+            if newly_discovered:
+                discovered_tool_names.update(newly_discovered)
+                logger.info(
+                    "discover_tools hydrated %d tool schema(s) for subsequent turns: %s",
+                    len(newly_discovered),
+                    sorted(newly_discovered),
+                )
 
             # If a primary tool returns a clear operational failure, expose the full
             # enabled catalogue on the next turn so a registered fallback can be selected.
@@ -1397,6 +1883,7 @@ class HermesAgentEngine:
                 clean_content = self._sanitize_degenerate_post_tool_greeting(
                     clean_content, working_messages, total_tool_calls
                 )
+                clean_content = self._sanitize_unicode(clean_content)
                 synthesis_message = Message(role="assistant", content=clean_content)
                 working_messages.append(synthesis_message)
                 run_messages.append(synthesis_message)
@@ -1408,13 +1895,12 @@ class HermesAgentEngine:
                         "model_used": synth_resp.model or last_model_used,
                         "latency_ms": elapsed_ms,
                     }
-                    task_ref = asyncio.create_task(
+                    self.create_background_task(
                         self._persist_turns_background(
                             session_id, new_msgs, messages_before, execution_meta=synth_meta
-                        )
+                        ),
+                        name="persist_synthesis_turns",
                     )
-                    self._background_tasks.add(task_ref)
-                    task_ref.add_done_callback(self._background_tasks.discard)
 
                 return EngineResult(
                     content=clean_content,
@@ -1476,23 +1962,21 @@ class HermesAgentEngine:
                 "model_used": last_model_used,
                 "latency_ms": elapsed_ms,
             }
-            task_ref = asyncio.create_task(
+            self.create_background_task(
                 self._persist_turns_background(
                     session_id, new_msgs, messages_before, execution_meta=cutoff_meta
-                )
+                ),
+                name="persist_cutoff_turns",
             )
-            self._background_tasks.add(task_ref)
-            task_ref.add_done_callback(self._background_tasks.discard)
 
         # Fire-and-forget: learn implicit user preferences post-turn
         if self.preference_learner is not None:
             latest_user = next((m.content for m in reversed(working_messages) if m.role == "user"), None)
             if latest_user:
-                pref_task = asyncio.create_task(
-                    self._learn_preferences_background(latest_user, cutoff_message)
+                self.create_background_task(
+                    self._learn_preferences_background(latest_user, cutoff_message),
+                    name="learn_cutoff_preferences",
                 )
-                self._background_tasks.add(pref_task)
-                pref_task.add_done_callback(self._background_tasks.discard)
 
         if self.telemetry:
             self.telemetry.emit_sync(

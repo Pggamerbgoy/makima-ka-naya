@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import csv
 import logging
-import re
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from makima.core.guardrails import sanitize_untrusted_html, strip_invisible_text
 from makima.tools.filesystem.safe_io import (
     BoundaryTraversalError,
     get_workspace_dir,
@@ -257,27 +257,30 @@ def _fallback_csv(path: Path) -> str:
 
 
 def _fallback_html(path: Path) -> str:
-    """Extracts clean Markdown from HTML content."""
+    """Extracts sanitized visible text from HTML content without hidden DOM or invisible smuggling."""
     try:
         content = path.read_text(encoding="utf-8", errors="replace")
-        try:
-            import markdownify
-            return markdownify.markdownify(content, heading_style="ATX").strip()
-        except ImportError:
-            clean = re.sub(r"<[^>]+>", " ", content)
-            return re.sub(r"\s+", " ", clean).strip()
+        return sanitize_untrusted_html(content)
     except Exception as exc:  # noqa: BLE001
         logger.debug("html extraction failed on '%s': %s", path.name, exc)
         return ""
 
 
 def _fallback_text(path: Path) -> str:
-    """Extracts raw text from plain text and source files."""
+    """Extracts raw text from plain text and source files (UTF-8 strict first)."""
     try:
-        return path.read_text(encoding="utf-8", errors="replace").strip()
+        raw_bytes = path.read_bytes()
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw_bytes.decode("utf-8", errors="replace")
+        return strip_invisible_text(text).strip()
     except Exception as exc:  # noqa: BLE001
         logger.debug("text extraction failed on '%s': %s", path.name, exc)
         return ""
+
+
+_PLAIN_TEXT_EXTENSIONS = {".txt", ".md", ".markdown", ".log", ".rst"}
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +291,9 @@ def _fallback_text(path: Path) -> str:
     name="read_document",
     description="Converts documents (PDF, DOCX, XLSX, PPTX, CSV, HTML, TXT) directly into clean structured Markdown using MarkItDown with robust specialized fallback engines.",
     tags=["documents", "reader", "markdown", "ingest"],
+    purpose="Ingest PDF, DOCX, XLSX, PPTX, CSV, HTML, or TXT files as clean Markdown.",
+    capabilities=["Multi-format document parsing via MarkItDown with specialized fallbacks"],
+    use_when=["Reading PDFs, spreadsheets, presentations, HTML, or CSV tables into Markdown"],
 )
 def read_document(file_path: str, max_chars: int = 15000) -> dict[str, Any]:
     """
@@ -330,49 +336,66 @@ def read_document(file_path: str, max_chars: int = 15000) -> dict[str, Any]:
     converter_used = "markitdown"
     title: str | None = None
     markitdown_failed = False
+    handled = False
 
-    # Tier 1: Microsoft MarkItDown ingestion
-    try:
-        from markitdown import MarkItDown
-        md = MarkItDown()
-        result = md.convert(str(resolved))
-        if result:
-            markdown_text = (result.markdown or result.text_content or "").strip()
-            title = getattr(result, "title", None)
-            if not markdown_text:
-                markitdown_failed = True
-    except Exception as exc:  # noqa: BLE001
-        logger.debug(
-            "MarkItDown conversion failed for '%s' (ext: %s): %s. Triggering fallback parser.",
-            resolved.name,
-            ext,
-            exc,
-        )
-        markitdown_failed = True
+    # HTML documents must pass through DOM-aware hidden-element and invisible-text sanitization
+    if ext in (".html", ".htm"):
+        markdown_text = _fallback_html(resolved)
+        converter_used = "html_sanitized"
+        handled = True
+    elif ext in _PLAIN_TEXT_EXTENSIONS:
+        try:
+            decoded_txt = resolved.read_bytes().decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+            markdown_text = strip_invisible_text(decoded_txt).strip()
+            converter_used = "text_utf8"
+            handled = True
+        except UnicodeDecodeError:
+            handled = False
+    if not handled:
+        # Tier 1: Microsoft MarkItDown ingestion
+        try:
+            from markitdown import MarkItDown
+            md = MarkItDown()
+            result = md.convert(str(resolved))
+            if result:
+                markdown_text = (result.markdown or result.text_content or "").strip()
+                title = getattr(result, "title", None)
+                if not markdown_text:
+                    markitdown_failed = True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "MarkItDown conversion failed for '%s' (ext: %s): %s. Triggering fallback parser.",
+                resolved.name,
+                ext,
+                exc,
+            )
+            markitdown_failed = True
 
-    # Tier 2: Specialized library-first fallbacks
-    if markitdown_failed or not markdown_text:
-        if ext == ".pdf":
-            markdown_text = _fallback_pdf(resolved)
-            converter_used = "pdfplumber"
-        elif ext in (".docx", ".doc"):
-            markdown_text = _fallback_docx(resolved)
-            converter_used = "python-docx"
-        elif ext in (".xlsx", ".xls"):
-            markdown_text = _fallback_xlsx(resolved)
-            converter_used = "openpyxl"
-        elif ext in (".pptx", ".ppt"):
-            markdown_text = _fallback_pptx(resolved)
-            converter_used = "python-pptx"
-        elif ext == ".csv":
-            markdown_text = _fallback_csv(resolved)
-            converter_used = "csv"
-        elif ext in (".html", ".htm"):
-            markdown_text = _fallback_html(resolved)
-            converter_used = "html"
-        else:
-            markdown_text = _fallback_text(resolved)
-            converter_used = "text"
+        # Tier 2: Specialized library-first fallbacks
+        if markitdown_failed or not markdown_text:
+            if ext == ".pdf":
+                markdown_text = _fallback_pdf(resolved)
+                converter_used = "pdfplumber"
+            elif ext in (".docx", ".doc"):
+                markdown_text = _fallback_docx(resolved)
+                converter_used = "python-docx"
+            elif ext in (".xlsx", ".xls"):
+                markdown_text = _fallback_xlsx(resolved)
+                converter_used = "openpyxl"
+            elif ext in (".pptx", ".ppt"):
+                markdown_text = _fallback_pptx(resolved)
+                converter_used = "python-pptx"
+            elif ext == ".csv":
+                markdown_text = _fallback_csv(resolved)
+                converter_used = "csv"
+            else:
+                markdown_text = _fallback_text(resolved)
+                converter_used = "text"
+
+    # Strip invisible Unicode smuggling characters across all document formats
+    markdown_text = strip_invisible_text(markdown_text).strip()
+    if title:
+        title = strip_invisible_text(title).strip() or None
 
     # Truncation and metadata formatting
     total_chars = len(markdown_text)

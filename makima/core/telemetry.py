@@ -29,6 +29,43 @@ logger = logging.getLogger("makima.core.telemetry")
 _TELEMETRY: Optional["StructuredTelemetry"] = None
 _background_tasks: set[asyncio.Task[Any]] = set()
 
+_SENSITIVE_KEY_PARTS = (
+    "api_key", "apikey", "access_token", "refresh_token", "authorization",
+    "password", "passwd", "secret", "private_key", "cookie", "session_token",
+)
+
+
+def redact_telemetry_data(value: Any, *, key: str = "") -> Any:
+    """Return JSON-safe telemetry data with secrets and sensitive fields removed."""
+    key_lower = key.lower()
+    if any(part in key_lower for part in _SENSITIVE_KEY_PARTS):
+        return "[REDACTED_SENSITIVE_FIELD]"
+    if isinstance(value, dict):
+        return {str(item_key): redact_telemetry_data(item_value, key=str(item_key)) for item_key, item_value in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [redact_telemetry_data(item, key=key) for item in value]
+    if isinstance(value, str):
+        try:
+            from makima.core.guardrails import filter_secrets
+            return filter_secrets(value)
+        except Exception:
+            return value
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return str(value)
+
+
+def _finish_background_write(task: asyncio.Task[Any]) -> None:
+    """Consume background telemetry write failures without leaking task errors."""
+    try:
+        if task.cancelled():
+            return
+        task.result()
+    except (Exception, asyncio.CancelledError) as exc:
+        logger.debug("Telemetry file write failed (non-critical): %s", exc)
+    finally:
+        _background_tasks.discard(task)
+
 
 def get_telemetry() -> "StructuredTelemetry":
     """Returns the module-level telemetry singleton, creating it on first call."""
@@ -46,7 +83,7 @@ class TelemetryEvent:
     def __init__(self, event_type: str, data: Optional[Dict[str, Any]] = None) -> None:
         self.event_type = event_type
         self.timestamp = time.time()
-        self.data: Dict[str, Any] = data or {}
+        self.data: Dict[str, Any] = redact_telemetry_data(data or {})
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -91,9 +128,18 @@ class StructuredTelemetry:
         self.enabled = enabled
 
         self._buffer: Deque[Dict[str, Any]] = deque(maxlen=self.buffer_size)
-        self._lock = asyncio.Lock()
+        self._lock: Optional[asyncio.Lock] = None
+        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
         self._current_date: str = ""
         self._log_file: Optional[Path] = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        """Returns an asyncio.Lock bound to the currently running event loop."""
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
 
     def _get_log_file(self) -> Path:
         """Returns today's log file path, updating on date change."""
@@ -116,7 +162,7 @@ class StructuredTelemetry:
         event_dict = event.to_dict()
         jsonl_line = event.to_jsonl()
 
-        async with self._lock:
+        async with self._get_lock():
             self._buffer.append(event_dict)
 
         # Write to JSONL file in thread (non-blocking)
@@ -143,7 +189,7 @@ class StructuredTelemetry:
             loop = asyncio.get_running_loop()
             task = loop.create_task(asyncio.to_thread(_append_jsonl, log_file, jsonl_line))
             _background_tasks.add(task)
-            task.add_done_callback(_background_tasks.discard)
+            task.add_done_callback(_finish_background_write)
         except RuntimeError:
             try:
                 _append_jsonl(log_file, jsonl_line)

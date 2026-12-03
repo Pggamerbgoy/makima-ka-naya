@@ -5,9 +5,12 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+import os
+import re
 import shutil
+import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from makima.plugins.manifest import PluginKind, PluginManifest
 from makima.plugins.mcp_client import MCPManager
@@ -30,18 +33,77 @@ class PluginManager:
     def secrets_path(self) -> Path:
         return self.directory / ".secrets.json"
 
-    def _read_secrets(self) -> Dict[str, Dict[str, str]]:
+    def _sanitize_plugin_id(self, plugin_id: str) -> str:
+        if not isinstance(plugin_id, str):
+            raise ValueError("Plugin ID must be a non-empty string.")
+        raw = plugin_id.strip()
+        if (
+            not raw
+            or "\x00" in raw
+            or ".." in raw
+            or "/" in raw
+            or "\\" in raw
+            or ":" in raw
+            or os.path.splitdrive(raw)[0]
+        ):
+            raise ValueError("Invalid plugin ID: path traversal or separator characters are not allowed.")
+        safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", raw).strip(".")
+        if not safe_id or safe_id in {".", ".."}:
+            raise ValueError("Invalid plugin ID after sanitization.")
+        folder = (self.directory / safe_id).resolve()
+        try:
+            rel = folder.relative_to(self.directory)
+        except ValueError as exc:
+            raise ValueError("Invalid plugin ID: escapes plugin directory.") from exc
+        if folder == self.directory or len(rel.parts) != 1:
+            raise ValueError("Invalid plugin ID: must resolve to a direct plugin subdirectory.")
+        return safe_id
+
+    @staticmethod
+    def _atomic_write_text(path: Path, content: str, *, mode: Optional[int] = None) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if mode is not None and os.name != "nt":
+                os.chmod(temporary, mode)
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def _read_secrets(self) -> Dict[str, Dict[str, Any]]:
         if not self.secrets_path.is_file():
             return {}
         try:
-            return json.loads(self.secrets_path.read_text(encoding="utf-8"))
+            loaded = json.loads(self.secrets_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                return {}
+            parsed: Dict[str, Dict[str, Any]] = {}
+            for k, v in loaded.items():
+                if not isinstance(v, dict):
+                    continue
+                entry: Dict[str, Any] = {}
+                for sk, sv in v.items():
+                    if isinstance(sv, dict):
+                        entry[str(sk)] = {str(ek): str(ev) for ek, ev in sv.items()}
+                    else:
+                        entry[str(sk)] = str(sv)
+                parsed[str(k)] = entry
+            return parsed
         except Exception:
             return {}
 
     def _write_secrets(self, secrets: Dict[str, Dict[str, str]]) -> None:
         try:
-            self.directory.mkdir(parents=True, exist_ok=True)
-            self.secrets_path.write_text(json.dumps(secrets, indent=2), encoding="utf-8")
+            self._atomic_write_text(
+                self.secrets_path,
+                json.dumps(secrets, indent=2),
+                mode=0o600,
+            )
         except Exception as exc:
             logger.warning("Could not persist plugin secrets: %s", exc)
 
@@ -56,10 +118,20 @@ class PluginManager:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 plugin_id = str(raw.get("id") or raw["name"])
                 
-                # Merge persisted server-side secret if available
+                # Merge persisted server-side secrets without clobbering manifest header_name
                 auth_cfg = dict(raw.get("auth_config") or {})
+                env_cfg = {str(k): str(v) for k, v in (raw.get("env") or {}).items()}
+                headers_cfg = {str(k): str(v) for k, v in (raw.get("headers") or {}).items()}
                 if plugin_id in secrets:
-                    auth_cfg.update(secrets[plugin_id])
+                    for s_key, s_val in secrets[plugin_id].items():
+                        if s_key == "__env__" and isinstance(s_val, dict):
+                            env_cfg.update({str(ek): str(ev) for ek, ev in s_val.items()})
+                        elif s_key == "__headers__" and isinstance(s_val, dict):
+                            headers_cfg.update({str(hk): str(hv) for hk, hv in s_val.items()})
+                        elif isinstance(s_val, str):
+                            if s_key == "header_name" and auth_cfg.get("header_name"):
+                                continue
+                            auth_cfg[s_key] = s_val
 
                 manifest = PluginManifest(
                     name=str(raw["name"]),
@@ -75,9 +147,10 @@ class PluginManager:
                     module=raw.get("module"),
                     command=raw.get("command"),
                     args=tuple(str(item) for item in raw.get("args", [])),
-                    env={str(k): str(v) for k, v in (raw.get("env") or {}).items()} or None,
+                    env=env_cfg or None,
+                    env_allowlist=tuple(str(item) for item in raw.get("env_allowlist", []) if str(item).strip()),
                     url=raw.get("url"),
-                    headers=dict(raw.get("headers") or {}),
+                    headers=headers_cfg,
                     spec_url=raw.get("spec_url"),
                     spec_raw=raw.get("spec_raw"),
                     base_url=raw.get("base_url"),
@@ -92,34 +165,62 @@ class PluginManager:
         return result
 
     def get_manifest(self, plugin_id: str) -> Optional[PluginManifest]:
+        safe_id = self._sanitize_plugin_id(plugin_id)
+        raw_id = plugin_id.strip()
         for m in self.manifests():
-            if m.id == plugin_id or m.name == plugin_id:
+            if m.id == safe_id or m.id == raw_id or m.name == raw_id:
                 return m
         return None
 
     def save_manifest(self, manifest: PluginManifest, secret_token: Optional[str] = None) -> PluginManifest:
-        plugin_id = manifest.id or manifest.name
-        folder = self.directory / plugin_id
+        plugin_id = self._sanitize_plugin_id(manifest.id or manifest.name)
+        manifest.id = plugin_id
+        folder = (self.directory / plugin_id).resolve()
         folder.mkdir(parents=True, exist_ok=True)
 
-        # Separate secret token from publicly safe manifest
-        safe_auth_cfg = dict(manifest.auth_config)
-        if secret_token is not None:
-            safe_auth_cfg["token"] = ""
+        # Always scrub sensitive credentials from the publicly readable plugin.json manifest
+        safe_auth_cfg = dict(manifest.auth_config or {})
+        for secret_key in ("token", "api_key"):
+            if secret_key in safe_auth_cfg:
+                safe_auth_cfg[secret_key] = ""
+
+        secret_env = {
+            str(k): str(v)
+            for k, v in (manifest.env or {}).items()
+            if PluginManifest.is_sensitive_key(str(k)) and str(v)
+        }
+        secret_headers = {
+            str(k): str(v)
+            for k, v in (manifest.headers or {}).items()
+            if PluginManifest.is_sensitive_key(str(k)) and str(v)
+        }
+        if secret_token is not None or secret_env or secret_headers:
             secrets = self._read_secrets()
-            secrets.setdefault(plugin_id, {})["token"] = secret_token
-            if manifest.auth_config.get("header_name"):
-                secrets[plugin_id]["header_name"] = manifest.auth_config["header_name"]
+            entry = dict(secrets.get(plugin_id) or {})
+            if secret_token is not None:
+                entry["token"] = secret_token
+                entry.pop("header_name", None)
+            if secret_env:
+                merged_env = dict(entry.get("__env__") or {}) if isinstance(entry.get("__env__"), dict) else {}
+                merged_env.update(secret_env)
+                entry["__env__"] = merged_env
+            if secret_headers:
+                merged_headers = dict(entry.get("__headers__") or {}) if isinstance(entry.get("__headers__"), dict) else {}
+                merged_headers.update(secret_headers)
+                entry["__headers__"] = merged_headers
+            secrets[plugin_id] = entry
             self._write_secrets(secrets)
 
         payload = manifest.to_dict()
         # Do not write actual secret token to plugin.json
         payload["auth_config"] = safe_auth_cfg
-        (folder / "plugin.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        self._atomic_write_text(folder / "plugin.json", json.dumps(payload, indent=2))
         return manifest
 
     def delete_manifest(self, plugin_id: str) -> bool:
-        folder = self.directory / plugin_id
+        safe_id = self._sanitize_plugin_id(plugin_id)
+        folder = (self.directory / safe_id).resolve()
+        folder.relative_to(self.directory)
         deleted = False
         if folder.is_dir():
             shutil.rmtree(folder, ignore_errors=True)
@@ -127,14 +228,18 @@ class PluginManager:
         
         # Also clean up secrets
         secrets = self._read_secrets()
-        if plugin_id in secrets:
-            del secrets[plugin_id]
+        secrets_changed = False
+        for key in {safe_id, plugin_id.strip()}:
+            if key in secrets:
+                del secrets[key]
+                secrets_changed = True
+        if secrets_changed:
             self._write_secrets(secrets)
         
-        if plugin_id in self._active_tools:
-            del self._active_tools[plugin_id]
-        if plugin_id in self._openapi_clients:
-            del self._openapi_clients[plugin_id]
+        if safe_id in self._active_tools:
+            del self._active_tools[safe_id]
+        if safe_id in self._openapi_clients:
+            del self._openapi_clients[safe_id]
 
         return deleted
 

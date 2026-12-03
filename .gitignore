@@ -22,6 +22,8 @@ __pycache__/
 .claude-flow/
 .ruff_cache/
 .pytest_cache/
+.pytest-temp/
+.pytest_tmp/
 .swarm/
 
 # Agent scratchpads (preserve project rules and skills)
@@ -32,6 +34,11 @@ __pycache__/
 # Test reports & traces
 playwright-report/
 test-results/
+
+# Rust & Node build artifacts / runtime outputs
+native/*/target/
+workspace/
+eval_results_nim.json
 
 # Production build maps
 dist/*.map

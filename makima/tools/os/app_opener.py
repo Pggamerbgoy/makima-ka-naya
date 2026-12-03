@@ -15,12 +15,25 @@ import difflib
 import io
 import logging
 import os
+import shlex
 import shutil
-from typing import Any, Dict, List, Optional
+import subprocess
+from typing import Any, Dict, List, Optional, Union
 
 from makima.tools.registry import tool
 
 logger = logging.getLogger(__name__)
+
+
+def _verify_launch_postcondition(result: Any, arguments: dict[str, Any]) -> bool:
+    """Verify launch success is backed by a process/protocol initiation result."""
+    if not isinstance(result, dict) or result.get("success") is not True:
+        return False
+    if bool(arguments.get("dry_run")):
+        return bool(result.get("dry_run")) and bool(result.get("target"))
+    # Subprocess launches expose a PID; protocol/AppOpener launches expose a
+    # resolved target and an explicit success message from the backend.
+    return bool(result.get("pid") or result.get("target"))
 
 
 def _get_appopener() -> Any:
@@ -46,7 +59,10 @@ def get_installed_applications() -> List[str]:
     """
     try:
         app_names = list(_get_appopener().give_appnames(upper=False))
-        return sorted(app_names)
+        # Keep stable Windows aliases available even when AppOpener's catalog
+        # is incomplete (for example on a fresh profile or CI machine).
+        app_names.extend(name for name in ("calculator", "notepad") if name not in app_names)
+        return sorted(set(app_names))
     except Exception as exc:
         logger.warning("Failed to retrieve AppOpener application list: %s", exc)
         return []
@@ -79,29 +95,34 @@ def _resolve_application_target(app_name: str, match_closest: bool = True) -> Op
 
 @tool(
     name="launch_application",
-    description="Launch a desktop application or registered URI protocol.",
+    description="Launch a desktop application, web browser, or registered URI protocol with optional arguments or URL.",
     tags=["os", "apps", "execution"],
-    purpose="Start a named desktop application or registered URI protocol.",
+    always_loaded=True,
+    purpose="Start a named desktop application, browser, or registered URI protocol.",
     capabilities=[
-        "Resolve and launch an application by name.",
+        "Resolve and launch an application or browser by name.",
+        "Pass optional CLI arguments or a target URL when launching.",
         "Resolve a registered protocol URI and open its associated application.",
         "Perform a dry-run resolution without launching the target.",
     ],
     use_when=[
-        "The intended target is a desktop application that should be opened or launched.",
+        "The intended target is a desktop application or browser that should be opened or launched.",
     ],
     avoid_when=[
         "The user intends to close an application that is already running.",
-        "The user intends only to change playback state or interact with a website.",
     ],
     examples=[
         "Open the calculator application.",
-        "Launch a named desktop application.",
+        "Launch a named browser or desktop application with a URL or arguments.",
     ],
     side_effect="Launches an application or opens a registered protocol.",
+    supports_dry_run=True,
+    postconditions=["The application process or protocol launch was initiated, or dry-run resolution succeeded."],
+    postcondition_verifier=_verify_launch_postcondition,
 )
 def launch_application(
     app_name: str,
+    args: Optional[Union[List[str], str]] = None,
     match_closest: bool = True,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
@@ -110,6 +131,7 @@ def launch_application(
 
     Args:
         app_name: Name of the application (e.g. 'notepad', 'calc', 'spotify') or protocol URI (e.g. 'calc:', 'spotify:', 'ms-settings:').
+        args: Optional command line arguments when launching executables.
         match_closest: If True, attempts fuzzy matching when exact name is not registered.
         dry_run: If True, validates resolution without executing the application.
 
@@ -123,6 +145,54 @@ def launch_application(
         }
 
     clean_app = app_name.strip()
+    candidate = clean_app.rstrip(":")
+
+    # 0. Handle explicit arguments if provided
+    if args is not None:
+        parsed_args: List[str] = []
+        if isinstance(args, str):
+            if args.strip():
+                parsed_args = shlex.split(args.strip(), posix=False)
+        elif isinstance(args, (list, tuple)):
+            parsed_args = [str(a) for a in args]
+
+        which_exe = shutil.which(candidate) or shutil.which(f"{candidate}.exe") or candidate
+        cmd = [which_exe] + parsed_args
+        if dry_run:
+            return {
+                "success": True,
+                "app_name": clean_app,
+                "target": which_exe,
+                "command": cmd,
+                "method": "subprocess",
+                "dry_run": True,
+                "message": f"Command '{cmd}' is valid and ready to launch (dry-run).",
+            }
+        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                creationflags=creationflags,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+            return {
+                "success": True,
+                "pid": proc.pid,
+                "app_name": clean_app,
+                "executable": which_exe,
+                "command": cmd,
+                "message": f"Successfully launched '{clean_app}' (PID: {proc.pid}).",
+            }
+        except Exception as proc_exc:
+            return {
+                "success": False,
+                "app_name": clean_app,
+                "error": f"Failed to launch with arguments: {proc_exc}",
+            }
+
     is_protocol = ":" in clean_app or clean_app.startswith("ms-")
 
     # 1. Handle Protocol URIs directly via os.startfile
@@ -249,6 +319,7 @@ def launch_application(
     name="terminate_application",
     description="Close a running desktop application by application name.",
     tags=["os", "apps", "control"],
+    always_loaded=True,
     purpose="Request closure of a named application rather than modifying media playback.",
     capabilities=[
         "Find a running application by its user-visible name and request that it close.",

@@ -171,6 +171,10 @@ def _find_matching_child(
     name="inspect_app_ui",
     description="Inspect any Windows application control hierarchy via Microsoft UI Automation (UIA) without screenshots. Returns buttons, text boxes, menus, and controls.",
     tags=["desktop", "uia", "automation", "zero-vision"],
+    domain="desktop",
+    action="read",
+    target="application_ui_tree",
+    read_only=True,
 )
 def inspect_app_ui(
     title_query: str | None = None,
@@ -249,6 +253,10 @@ def inspect_app_ui(
     name="click_ui_element",
     description="Click or invoke a specific UI control (Button, MenuItem, Tab, ListItem) by name, control_type, or automation_id without vision.",
     tags=["desktop", "uia", "automation", "zero-vision"],
+    domain="desktop",
+    action="control",
+    target="ui_element",
+    side_effect="Invokes or clicks a native UI control in the target application.",
 )
 def click_ui_element(
     title_query: str | None = None,
@@ -333,6 +341,10 @@ def click_ui_element(
     name="set_ui_text",
     description="Type or set text in a specific UI text field, input, or search box using native UIA ValuePattern or keyboard typing.",
     tags=["desktop", "uia", "automation", "zero-vision"],
+    domain="desktop",
+    action="update",
+    target="ui_text_field",
+    side_effect="Replaces or types text into a native UI control.",
 )
 def set_ui_text(
     text: str,
@@ -434,6 +446,10 @@ def set_ui_text(
     name="read_ui_text",
     description="Read visible text and values from a specific UI control or an entire application window.",
     tags=["desktop", "uia", "automation", "zero-vision"],
+    domain="desktop",
+    action="read",
+    target="ui_text",
+    read_only=True,
 )
 def read_ui_text(
     title_query: str | None = None,
@@ -515,6 +531,10 @@ def read_ui_text(
     name="send_keys_to_app",
     description="Send keyboard keystrokes, shortcuts, and navigation keys to an application window (e.g. '{ENTER}', '^s', '^f', '%{F4}').",
     tags=["desktop", "uia", "automation", "zero-vision"],
+    domain="desktop",
+    action="control",
+    target="application_keyboard",
+    side_effect="Sends keystrokes to the target application window.",
 )
 def send_keys_to_app(
     keys: str,

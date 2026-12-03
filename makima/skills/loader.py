@@ -30,23 +30,26 @@ class Skill:
 
     def to_markdown(self) -> str:
         """Reconstructs the full markdown file with YAML frontmatter."""
+        tags_list = [str(t).strip() for t in (self.tags or []) if t is not None and str(t).strip()]
         meta = {
             "name": self.name,
-            "description": self.description,
-            "tags": self.tags,
-            "version": self.version,
+            "description": self.description or "",
+            "tags": tags_list,
+            "version": self.version or "1.0.0",
         }
         yaml_str = yaml.safe_dump(meta, sort_keys=False).strip()
-        return f"---\n{yaml_str}\n---\n\n{self.body.strip()}\n"
+        body_str = (self.body or "").strip()
+        return f"---\n{yaml_str}\n---\n\n{body_str}\n"
 
     def to_prompt_entry(self) -> str:
         """Formats the skill as a markdown section for LLM system prompt injection."""
-        tags_str = ", ".join(self.tags) if self.tags else "none"
+        tags_list = [str(t).strip() for t in (self.tags or []) if t is not None and str(t).strip()]
+        tags_str = ", ".join(tags_list) if tags_list else "none"
         header = f"### Skill: {self.name}"
         if self.description:
             header += f"\n**Description**: {self.description}"
         header += f"\n**Tags**: {tags_str}"
-        return f"{header}\n\n{self.body.strip()}"
+        return f"{header}\n\n{(self.body or '').strip()}"
 
 
 class SkillsLoader:
@@ -91,7 +94,8 @@ class SkillsLoader:
         frontmatter_match = re.match(r"^---\s*\n(.*?)\n---\s*(?:\n(.*))?$", norm, re.DOTALL)
         if frontmatter_match:
             try:
-                meta = yaml.safe_load(frontmatter_match.group(1)) or {}
+                loaded_meta = yaml.safe_load(frontmatter_match.group(1))
+                meta = loaded_meta if isinstance(loaded_meta, dict) else {}
             except Exception as yaml_err:
                 logger.warning("YAML parse error in %s: %s", file_path, yaml_err)
                 meta = {}
@@ -112,8 +116,13 @@ class SkillsLoader:
         )
         name = str(meta.get("name") or default_name).strip()
         description = str(meta.get("description") or "").strip()
-        tags_raw = meta.get("tags") or []
-        tags = [str(t).strip() for t in tags_raw] if isinstance(tags_raw, list) else [str(tags_raw).strip()]
+        tags_raw = meta.get("tags")
+        if isinstance(tags_raw, list):
+            tags = [str(t).strip() for t in tags_raw if t is not None and str(t).strip()]
+        elif isinstance(tags_raw, str):
+            tags = [t.strip() for t in tags_raw.split(",") if t.strip()]
+        else:
+            tags = []
         version = str(meta.get("version") or "1.0.0").strip()
 
         return Skill(
@@ -159,13 +168,19 @@ class SkillsLoader:
 
     def get_skill(self, name: str) -> Optional[Skill]:
         """Retrieves a skill by name (exact or case-insensitive)."""
+        if not name or not isinstance(name, str):
+            return None
+        clean_name = name.strip()
+        if not clean_name:
+            return None
+
         if not self._loaded:
             self.load_all()
 
-        if name in self._cache:
-            return self._cache[name]
+        if clean_name in self._cache:
+            return self._cache[clean_name]
 
-        lower = name.lower().strip()
+        lower = clean_name.lower()
         for k, v in self._cache.items():
             if k.lower() == lower:
                 return v
@@ -174,28 +189,46 @@ class SkillsLoader:
     def search_skills(self, query: str = "", tags: Optional[List[str]] = None) -> List[Skill]:
         """
         Searches skills by text query in name/description/body/tags and/or tag filter.
+        Returns an empty list when both query and tags are empty.
         """
+        q_lower = query.lower().strip() if isinstance(query, str) and query else ""
+        if isinstance(tags, str):
+            raw_tags = [tags]
+        else:
+            raw_tags = tags or []
+        target_tags = {
+            str(t).lower().strip()
+            for t in raw_tags
+            if t is not None and str(t).strip()
+        }
+
+        if not q_lower and not target_tags:
+            return []
+
         if not self._loaded:
             self.load_all()
 
         results: List[Skill] = []
-        q_lower = query.lower().strip() if query else ""
-        target_tags = set(t.lower().strip() for t in tags) if tags else set()
-
         for skill in self._cache.values():
+            s_tags = [
+                str(t).lower().strip()
+                for t in (skill.tags or [])
+                if t is not None and str(t).strip()
+            ]
             # Check tags
-            if target_tags:
-                skill_tags = set(t.lower().strip() for t in skill.tags)
-                if not (target_tags & skill_tags):
-                    continue
+            if target_tags and not (target_tags & set(s_tags)):
+                continue
 
             # Check query string
             if q_lower:
+                s_name = (skill.name or "").lower()
+                s_desc = (skill.description or "").lower()
+                s_body = (skill.body or "").lower()
                 text_match = (
-                    q_lower in skill.name.lower()
-                    or q_lower in skill.description.lower()
-                    or q_lower in skill.body.lower()
-                    or any(q_lower in t.lower() for t in skill.tags)
+                    q_lower in s_name
+                    or q_lower in s_desc
+                    or q_lower in s_body
+                    or any(q_lower in t for t in s_tags)
                 )
                 if not text_match:
                     continue
@@ -212,6 +245,9 @@ class SkillsLoader:
         """
         Constructs an optimized system prompt section containing active skills.
         """
+        if max_tokens_estimate is not None and max_tokens_estimate <= 0:
+            return ""
+
         if skills is None:
             if not self._loaded:
                 self.load_all()
@@ -222,7 +258,7 @@ class SkillsLoader:
 
         entries: List[str] = []
         current_chars = 0
-        max_chars = (max_tokens_estimate * 4) if max_tokens_estimate else None
+        max_chars = (max_tokens_estimate * 4) if max_tokens_estimate is not None else None
 
         for skill in skills:
             entry = skill.to_prompt_entry()

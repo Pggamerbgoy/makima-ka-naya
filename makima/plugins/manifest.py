@@ -34,6 +34,7 @@ class PluginManifest:
     command: Optional[str] = None
     args: tuple[str, ...] = ()
     env: Optional[Dict[str, str]] = None
+    env_allowlist: tuple[str, ...] = ()
     
     # For mcp_sse:
     url: Optional[str] = None
@@ -56,8 +57,23 @@ class PluginManifest:
             object.__setattr__(self, "id", self.name)
         if isinstance(self.args, list):
             object.__setattr__(self, "args", tuple(self.args))
+        if isinstance(self.env_allowlist, list):
+            object.__setattr__(self, "env_allowlist", tuple(str(x) for x in self.env_allowlist if str(x).strip()))
+
+    @staticmethod
+    def is_sensitive_key(key: str) -> bool:
+        upper = str(key or "").strip().upper()
+        return any(tok in upper for tok in ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "AUTH", "CREDENTIAL"))
 
     def to_dict(self) -> Dict[str, Any]:
+        redacted_env = {
+            k: ("" if self.is_sensitive_key(k) else v)
+            for k, v in (self.env or {}).items()
+        }
+        redacted_headers = {
+            k: ("" if self.is_sensitive_key(k) else v)
+            for k, v in (self.headers or {}).items()
+        }
         return {
             "id": self.id or self.name,
             "name": self.name,
@@ -72,9 +88,10 @@ class PluginManifest:
             "module": self.module,
             "command": self.command,
             "args": list(self.args),
-            "env": self.env or {},
+            "env": redacted_env,
+            "env_allowlist": list(self.env_allowlist),
             "url": self.url,
-            "headers": self.headers,
+            "headers": redacted_headers,
             "spec_url": self.spec_url,
             "spec_raw": self.spec_raw,
             "base_url": self.base_url,

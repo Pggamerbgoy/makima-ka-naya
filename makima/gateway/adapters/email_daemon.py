@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import email
+import email.header
 import email.utils
 import imaplib
 import logging
@@ -21,8 +22,9 @@ from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Union
 
+from makima.core.guardrails import sanitize_untrusted_html, strip_invisible_text
 from makima.gateway.adapters.base import BaseAdapter
 
 if TYPE_CHECKING:
@@ -35,44 +37,90 @@ logger = logging.getLogger("makima.gateway.adapters.email")
 PAIRING_CODE_REGEX = re.compile(r"\b(MK-[A-Z0-9]{4})\b", re.IGNORECASE)
 
 
+def _decode_email_header(value: Any) -> str:
+    """Decodes RFC 2047 MIME-encoded header values before stripping invisible characters."""
+    raw = str(value or "")
+    if not raw:
+        return ""
+    if "=?" not in raw:
+        return strip_invisible_text(raw).strip()
+    parts: List[str] = []
+    try:
+        for chunk, charset in email.header.decode_header(raw):
+            if isinstance(chunk, bytes):
+                enc = charset or "utf-8"
+                try:
+                    parts.append(chunk.decode(enc, errors="replace"))
+                except LookupError:
+                    parts.append(chunk.decode("utf-8", errors="replace"))
+            else:
+                parts.append(str(chunk))
+        decoded = "".join(parts)
+    except Exception:
+        decoded = raw
+    return strip_invisible_text(decoded).strip()
+
+
+def _decode_email_part(part: Any) -> str:
+    payload = part.get_payload(decode=True)
+    if not payload:
+        return ""
+    charset = part.get_content_charset() or "utf-8"
+    try:
+        return payload.decode(charset, errors="replace")
+    except Exception:
+        return payload.decode("utf-8", errors="replace")
+
+
 def parse_email_message(raw_bytes: bytes) -> Dict[str, Any]:
     """
-    Parses raw RFC822 email bytes into structured metadata and plain text content.
-    Extracts From, Subject, Message-ID, and decodes multipart or text bodies.
+    Parses raw RFC822 email bytes into structured metadata and sanitized plain text content.
+    Extracts From, Subject, Message-ID, decodes multipart or text/html bodies, strips
+    hidden HTML elements/scripts, and removes invisible Unicode smuggling characters.
     """
     msg = email.message_from_bytes(raw_bytes)
 
-    # 1. Headers
-    from_raw = msg.get("From", "")
+    # 1. Headers (RFC 2047 decoded + sanitized of invisible formatting characters)
+    from_raw = _decode_email_header(msg.get("From", ""))
     from_name, from_email = email.utils.parseaddr(from_raw)
-    subject = msg.get("Subject", "").strip()
-    message_id = msg.get("Message-ID", "").strip()
+    from_name = strip_invisible_text(from_name).strip()
+    subject = _decode_email_header(msg.get("Subject", ""))
+    message_id = _decode_email_header(msg.get("Message-ID", ""))
 
-    # 2. Extract Body (Prefer text/plain)
-    body_text = ""
+    # 2. Extract Body (Prefer text/plain, fallback cleanly to sanitized text/html)
+    plain_text = ""
+    html_text = ""
     if msg.is_multipart():
         for part in msg.walk():
-            content_type = part.get_content_type()
-            content_disposition = str(part.get("Content-Disposition", ""))
-
-            if content_type == "text/plain" and "attachment" not in content_disposition:
-                payload = part.get_payload(decode=True)
-                if payload:
-                    charset = part.get_content_charset() or "utf-8"
-                    try:
-                        body_text = payload.decode(charset, errors="replace")
-                        break
-                    except Exception:
-                        body_text = payload.decode("utf-8", errors="replace")
-                        break
+            content_type = (part.get_content_type() or "").lower()
+            content_disposition = str(part.get("Content-Disposition", "")).lower()
+            if "attachment" in content_disposition:
+                continue
+            if content_type == "text/plain" and not plain_text:
+                plain_text = _decode_email_part(part)
+            elif content_type == "text/html" and not html_text:
+                html_text = _decode_email_part(part)
     else:
-        payload = msg.get_payload(decode=True)
-        if payload:
-            charset = msg.get_content_charset() or "utf-8"
-            try:
-                body_text = payload.decode(charset, errors="replace")
-            except Exception:
-                body_text = payload.decode("utf-8", errors="replace")
+        content_type = (msg.get_content_type() or "").lower()
+        decoded = _decode_email_part(msg)
+        if content_type == "text/html":
+            html_text = decoded
+        else:
+            plain_text = decoded
+
+    if plain_text.strip():
+        if re.search(
+            r"<(?:!doctype\s+html|html|head|body|div|p|span|table|script|style|iframe|svg)(?:\s|>|/)",
+            plain_text,
+            re.IGNORECASE,
+        ):
+            body_text = sanitize_untrusted_html(plain_text)
+        else:
+            body_text = strip_invisible_text(plain_text)
+    elif html_text.strip():
+        body_text = sanitize_untrusted_html(html_text)
+    else:
+        body_text = ""
 
     return {
         "from_raw": from_raw,
@@ -130,6 +178,7 @@ class EmailAdapter(BaseAdapter):
         self._smtp_factory = smtp_factory
 
         self._poll_task: Optional[asyncio.Task] = None
+        self._background_tasks: Set[asyncio.Task] = set()
         self._stopping = False
 
     @property
@@ -270,10 +319,16 @@ class EmailAdapter(BaseAdapter):
 
         return client
 
-    async def check_unseen_emails(self, mark_seen: bool = True) -> List[Dict[str, Any]]:
+    async def check_unseen_emails(
+        self,
+        mark_seen: bool = True,
+        *,
+        raise_on_error: bool = False,
+    ) -> List[Dict[str, Any]]:
         """
         Connects via IMAP, searches for UNSEEN messages, processes each.
-        If mark_seen is False, uses non-destructive BODY.PEEK[] so messages stay unread in user's mail app.
+        Always fetches using non-destructive BODY.PEEK[] and only marks \\Seen
+        after handle_incoming_email succeeds (when mark_seen=True).
         """
         results: List[Dict[str, Any]] = []
 
@@ -285,21 +340,34 @@ class EmailAdapter(BaseAdapter):
                 if status != "OK" or not search_data or not search_data[0]:
                     return []
 
-                raw_emails = []
+                fetched_emails = []
                 msg_ids = search_data[0].split()
-                fetch_cmd = "(RFC822)" if mark_seen else "(BODY.PEEK[])"
                 for mid in msg_ids:
-                    f_status, f_data = imap.fetch(mid, fetch_cmd)
+                    f_status, f_data = imap.fetch(mid, "(BODY.PEEK[])")
                     if f_status == "OK" and f_data:
                         for part in f_data:
                             if isinstance(part, tuple) and len(part) >= 2:
-                                raw_emails.append(part[1])
+                                fetched_emails.append((mid, part[1]))
                                 break
-                    # Flag as seen only if requested
-                    if mark_seen:
-                        imap.store(mid, "+FLAGS", "\\Seen")
+                return fetched_emails
+            finally:
+                try:
+                    imap.close()
+                except Exception:
+                    pass
+                try:
+                    imap.logout()
+                except Exception:
+                    pass
 
-                return raw_emails
+        def _mark_seen_sync(mids: List[Any]) -> None:
+            if not mids:
+                return
+            imap = self._get_imap_connection()
+            try:
+                imap.select("INBOX")
+                for mid in mids:
+                    imap.store(mid, "+FLAGS", "\\Seen")
             finally:
                 try:
                     imap.close()
@@ -311,12 +379,18 @@ class EmailAdapter(BaseAdapter):
                     pass
 
         try:
-            raw_emails = await asyncio.to_thread(_fetch_sync)
-            for raw_bytes in raw_emails:
+            fetched_emails = await asyncio.to_thread(_fetch_sync)
+            processed_mids: List[Any] = []
+            for mid, raw_bytes in fetched_emails:
                 res = await self.handle_incoming_email(raw_bytes)
                 if res:
                     results.append(res)
+                    processed_mids.append(mid)
+            if mark_seen and processed_mids:
+                await asyncio.to_thread(_mark_seen_sync, processed_mids)
         except Exception as exc:
+            if raise_on_error:
+                raise
             logger.debug(f"IMAP poll error: {exc}")
 
         return results
@@ -327,7 +401,7 @@ class EmailAdapter(BaseAdapter):
         consecutive_errors = 0
         while not self._stopping:
             try:
-                await self.check_unseen_emails()
+                await self.check_unseen_emails(raise_on_error=True)
                 consecutive_errors = 0
                 sleep_s = self.poll_interval
             except Exception as e:
@@ -464,6 +538,8 @@ class EmailAdapter(BaseAdapter):
         self._stopping = False
         self._is_connected = True
         self._poll_task = asyncio.create_task(self._poll_loop())
+        self._background_tasks.add(self._poll_task)
+        self._poll_task.add_done_callback(self._background_tasks.discard)
         logger.info("Email adapter daemon started.")
 
     async def stop(self) -> None:

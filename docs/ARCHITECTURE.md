@@ -39,9 +39,9 @@ SafeTask seed files
 
 ## Verification surface
 
-- `tests/test_windows_safe_osworld.py`: allowlist, path traversal, exact and
-  semantic evaluator, manifest, and task-catalog contracts.
-- `tests/test_osworld_makima.py`: attribution and engine/registry contracts.
+- `tests/test_tools_desktop_os.py`: allowlist, path traversal, exact and
+  semantic evaluator, manifest, and task-catalog contracts, plus attribution and
+  engine/registry contracts (`-k osworld`).
 
 ## Browser command deck
 
@@ -89,3 +89,28 @@ default `chat` profile.
 optionally connects trusted MCP stdio servers when the `mcp` extra is installed.
 MCP tools are normalized into the existing registry and inherit the same engine
 guardrails and capability filtering.
+
+## Tool-calling reliability contract
+
+The provider-neutral tool loop keeps model intent separate from runtime authority:
+the model selects from active schemas, while Makima canonicalizes names, validates
+arguments, applies guardrails/approval, executes through the gateway, and returns
+a normalized `ToolResult`. Legacy diagnostic prefixes remain in structured failure
+messages for compatibility with existing recovery logic.
+
+The gateway retries a failed call once only when the tool is explicitly marked
+idempotent and the normalized result is retryable. Optional output schemas and
+postcondition verifier callbacks run after execution; their failures become
+model-visible tool failures and are never cached as successful idempotent results.
+
+Tool metadata can describe domain, action, target, preconditions, postconditions,
+side effects, idempotency, and risk. Semantic retrieval uses confidence tiers to
+shortlist tools; fallback schemas remain hidden until targeted recovery is needed.
+
+Memory recall is hybrid: vector search handles semantic matches and episodic FTS
+preserves exact commands, names, and identifiers; duplicate persistent facts are
+deduplicated before writing.
+
+Optional Windows integrations are dependency-isolated: UIA, WinRT media, Core
+Audio, and toast backends can be unavailable without preventing registry/core
+tool loading. Their packages are declared with Windows-only dependency markers.

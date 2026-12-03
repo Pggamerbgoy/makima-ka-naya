@@ -50,6 +50,9 @@ CELL_BORDER = Border(
     name="create_excel_sheet",
     description="Creates a styled Excel workbook (.xlsx) with custom headers, styled data rows, auto-adjusted column widths, and frozen header panes.",
     tags=["documents", "excel", "office"],
+    purpose="Generate formatted .xlsx spreadsheets from structured headers and row data.",
+    capabilities=["Create Excel workbooks from tabular rows converted or parsed from CSV, JSON, or web tables"],
+    use_when=["Converting CSV or structured tabular data into an Excel (.xlsx) workbook"],
 )
 def create_excel_sheet(
     file_path: str,
@@ -164,6 +167,9 @@ def create_excel_sheet(
     name="read_excel_sheet",
     description="Reads data from an Excel spreadsheet into a structured dictionary of headers, rows, and sheet names.",
     tags=["documents", "excel", "office"],
+    purpose="Inspect headers, sheet names, and structured row records inside .xlsx workbooks.",
+    capabilities=["Bounded Excel sheet parsing to structured headers and rows"],
+    use_when=["Reading or verifying contents of a workspace Excel spreadsheet"],
 )
 def read_excel_sheet(
     file_path: str,

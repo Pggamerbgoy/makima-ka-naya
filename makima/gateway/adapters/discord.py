@@ -11,7 +11,7 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, List, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Set, Union
 
 import discord
 
@@ -45,6 +45,7 @@ class DiscordAdapter(BaseAdapter):
         self._intents = intents or self._default_intents()
         self._client: Optional[discord.Client] = None
         self._bot_task: Optional[asyncio.Task] = None
+        self._background_tasks: Set[asyncio.Task] = set()
 
     @property
     def name(self) -> str:
@@ -289,6 +290,8 @@ class DiscordAdapter(BaseAdapter):
 
         logger.info("Starting Discord adapter...")
         self._bot_task = asyncio.create_task(self._client.start(self._token))
+        self._background_tasks.add(self._bot_task)
+        self._bot_task.add_done_callback(self._background_tasks.discard)
 
         # Wait briefly for connection or ready event
         try:

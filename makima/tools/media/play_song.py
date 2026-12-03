@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
+import types
 import urllib.parse
 import webbrowser
 from typing import Any
@@ -17,6 +19,29 @@ from typing import Any
 from makima.tools.registry import tool
 
 logger = logging.getLogger(__name__)
+
+# `youtube-search-python` exposes `youtubesearchpython`, while older Makima
+# integrations use `youtube_search.YoutubeSearch`. Register a small compatibility
+# module so both provider-neutral callers and existing patch points work.
+try:
+    import youtube_search  # type: ignore[import-not-found]  # noqa: F401
+except Exception:
+    try:
+        from youtubesearchpython import VideosSearch
+
+        class _YoutubeSearchCompat:
+            def __init__(self, query: str, max_results: int = 1) -> None:
+                self._search = VideosSearch(query, limit=max_results)
+
+            def to_dict(self) -> list[dict[str, Any]]:
+                result = self._search.result() or {}
+                return result.get("result", []) if isinstance(result, dict) else []
+
+        _compat_module = types.ModuleType("youtube_search")
+        _compat_module.YoutubeSearch = _YoutubeSearchCompat
+        sys.modules.setdefault("youtube_search", _compat_module)
+    except Exception:
+        pass
 
 
 def _open_media_visible(url_or_path: str, browser: str | None = None) -> tuple[bool, str]:
@@ -298,6 +323,10 @@ def _play_local_media(path_or_query: str, auto_open: bool) -> dict[str, Any]:
         "Open an explicitly supplied local media file.",
     ],
     side_effect="Starts playback or opens a service/application; does not close an existing app.",
+    domain="media",
+    action="start",
+    target="new_content",
+    idempotent=False,
 )
 def play_song(
     query: str,

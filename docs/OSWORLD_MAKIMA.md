@@ -24,7 +24,7 @@ backend model.
 ## Local contract test
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\Python\Python314\python.exe" -m pytest tests\test_osworld_makima.py -q -p no:cacheprovider
+& "$env:LOCALAPPDATA\Programs\Python\Python314\python.exe" -m pytest tests\test_tools_desktop_os.py -k osworld -q -p no:cacheprovider
 ```
 
 The test uses a deterministic backend and a real `HermesAgentEngine` plus
@@ -53,20 +53,18 @@ For the `Run Continuous` benchmark on Daytona, stop a continuous run with `Ctrl+
 & "$env:LOCALAPPDATA\Programs\Python\Python314\python.exe" -m benchmarks.run_osworld_makima "Complete the task in the VM" --runtime daytona --max-steps 15 --continuous --interval 5
 ```
 
-Probe all five configured models first with:
+Probe all five configured OSWorld cascade models first with:
 
 ```powershell
 & "$env:LOCALAPPDATA\Programs\Python\Python314\python.exe" -m benchmarks.check_dashscope_models
 ```
 
-The OSWorld cascade is isolated to eight Alibaba Qwen backends. The visual
-models are first: `qwen3-vl-plus-2025-12-19`, `qwen3-vl-plus`, and
-`qwen3-vl-flash-2025-10-15`, followed by `qwen3.8-max`, `qwen3.7-max`,
-`qwen3.7-plus`, `qwen3.6-plus`, and `qwen-plus`. They use DashScope's OpenAI-compatible
-`/compatible-mode/v1` international endpoint and `DASHSCOPE_API_KEY`. For a
-workspace-specific key, override the endpoint with
-`MAKIMA_PROVIDERS__BACKENDS__ALIBABA_QWEN_MAX__BASE_URL` and apply the same
-endpoint to the other four entries; DashScope keys and endpoints must use the
+The OSWorld cascade prioritizes Alibaba Qwen backends (`alibaba_qwen_flash` and
+`alibaba_qwen_omni_plus`, using DashScope's OpenAI-compatible `/compatible-mode/v1`
+international endpoint and `DASHSCOPE_API_KEY`) followed by `openrouter_free`, `groq`,
+and `ollama` fallbacks. For a workspace-specific key, override the endpoint with
+`MAKIMA_PROVIDERS__BACKENDS__ALIBABA_QWEN_FLASH__BASE_URL` and apply the same
+endpoint to the other DashScope entries; DashScope keys and endpoints must use the
 same region.
 
 ## Daytona

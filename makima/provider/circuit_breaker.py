@@ -50,7 +50,16 @@ class CircuitBreaker:
         self._last_state_change = time.monotonic()
         self._cooldown_expiry = 0.0
         self._half_open_in_flight = False
-        self._lock = asyncio.Lock()
+        self._lock: Optional[asyncio.Lock] = None
+        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        """Lazily returns an asyncio.Lock bound to the current running event loop."""
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
 
     @property
     def state(self) -> CircuitState:
@@ -85,7 +94,7 @@ class CircuitBreaker:
         Asynchronously validates whether a request should be dispatched.
         In HALF_OPEN state, strictly allows only ONE trial probe in-flight to prevent thundering herd.
         """
-        async with self._lock:
+        async with self._get_lock():
             now = time.monotonic()
             if self._state == CircuitState.OPEN:
                 if now >= self._cooldown_expiry:
@@ -104,7 +113,7 @@ class CircuitBreaker:
 
     async def record_success(self) -> None:
         """Records a successful response, resetting failures and restoring CLOSED state."""
-        async with self._lock:
+        async with self._get_lock():
             self._consecutive_failures = 0
             self._half_open_in_flight = False
             if self._state != CircuitState.CLOSED:
@@ -116,7 +125,7 @@ class CircuitBreaker:
         Records an execution failure (e.g. HTTP 429, 503, Timeout).
         Trips breaker to OPEN when failure threshold is reached.
         """
-        async with self._lock:
+        async with self._get_lock():
             self._consecutive_failures += 1
             self._half_open_in_flight = False
             now = time.monotonic()
@@ -140,3 +149,4 @@ class CircuitBreaker:
         self._consecutive_failures = 0
         self._last_state_change = time.monotonic()
         self._cooldown_expiry = 0.0
+        self._half_open_in_flight = False

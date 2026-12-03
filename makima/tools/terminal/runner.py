@@ -14,7 +14,6 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from makima.config import get_settings
 from makima.core.guardrails import Guardrails
 from makima.tools.registry import ToolExecutionError, tool
 
@@ -37,14 +36,16 @@ class CommandTimeoutError(ToolExecutionError, TimeoutError):
 def get_workspace_dir(custom_path: Optional[Union[str, Path]] = None) -> Path:
     """
     Dynamically resolves and ensures the sandbox workspace directory.
-    Falls back to ~/.makima/workspace if settings are unavailable.
+    Delegates to safe_io.get_workspace_dir() when custom_path is None so terminal
+    commands share set_workspace_dir() overrides with filesystem and document tools.
     """
     if custom_path is not None:
         ws = Path(custom_path).expanduser().resolve()
     else:
         try:
-            settings = get_settings()
-            ws = settings.workspace_dir_path.resolve()
+            from makima.tools.filesystem.safe_io import get_workspace_dir as get_fs_workspace_dir
+
+            ws = get_fs_workspace_dir().resolve()
         except Exception:
             ws = (Path.home() / ".makima" / "workspace").resolve()
 
@@ -172,12 +173,107 @@ SHELL_BUILTINS: set[str] = {
 }
 
 
+_WIN_PYTHON_CMDS: set[str] = {"python", "python3", "python.exe"}
+_WIN_PWSH_CMDS: set[str] = {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}
+_WIN_CHAIN_SEPS: set[str] = {"&&", "||", "&", "|"}
+
+
+def _strip_outer_quotes(token: str) -> str:
+    """Strip matching outer single/double quotes preserved by shlex(..., posix=False)."""
+    if len(token) >= 2 and (
+        (token[0] == '"' and token[-1] == '"')
+        or (token[0] == "'" and token[-1] == "'")
+    ):
+        return token[1:-1]
+    return token
+
+
+def _has_unquoted_shell_operators(command: str, operators: Tuple[str, ...]) -> bool:
+    """Detect shell operators occurring outside single- and double-quoted strings."""
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(command):
+        escaped = sys.platform != "win32" and idx > 0 and command[idx - 1] == "\\"
+        if ch == "'" and not in_double and not escaped:
+            in_single = not in_single
+        elif ch == '"' and not in_single and not escaped:
+            in_double = not in_double
+        elif not in_single and not in_double and ch in operators:
+            return True
+    return False
+
+
+def _encode_windows_shell_payload(
+    cmd_kind: str, flag: str, payload: str
+) -> Optional[Tuple[str, str]]:
+    """Convert newline/metacharacter -c/-Command code strings into single-line safe payloads for cmd.exe."""
+    import base64
+
+    if not any(ch in payload for ch in "\n\r&|<>^"):
+        return None
+    if cmd_kind == "python" and flag == "-c":
+        b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+        return "-c", f"import base64;exec(base64.b64decode('{b64}').decode('utf-8'))"
+    if cmd_kind == "pwsh" and flag in {"-c", "-command"}:
+        b64 = base64.b64encode(payload.encode("utf-16le")).decode("ascii")
+        return "-EncodedCommand", b64
+    return None
+
+
+def _prepare_windows_shell_tokens(clean_parts: List[str]) -> List[str]:
+    """Normalize Python executables and multiline code payloads before cmd.exe /c."""
+    out: List[str] = []
+    at_cmd_pos = True
+    cmd_kind = ""
+    pending_flag = ""
+
+    for tok in clean_parts:
+        low = tok.lower()
+        if at_cmd_pos:
+            cmd_kind = "python" if low in _WIN_PYTHON_CMDS else ("pwsh" if low in _WIN_PWSH_CMDS else "")
+            out.append(sys.executable if cmd_kind == "python" else tok)
+            at_cmd_pos, pending_flag = False, ""
+            continue
+        if tok in _WIN_CHAIN_SEPS:
+            out.append(tok)
+            at_cmd_pos, cmd_kind, pending_flag = True, "", ""
+            continue
+        encoded = _encode_windows_shell_payload(cmd_kind, pending_flag, tok) if pending_flag else None
+        if encoded is not None:
+            out[-1], tok = encoded
+        out.append(tok)
+        pending_flag = low if ((cmd_kind == "python" and tok == "-c") or (cmd_kind == "pwsh" and low in {"-c", "-command"})) else ""
+    return out
+
+
+def _resolve_windows_command_args(
+    clean_parts: List[str], has_shell_operators: bool
+) -> Tuple[str, List[str]]:
+    """Resolve executable vs cmd.exe /c arguments on Windows."""
+    import shutil
+
+    first_token = clean_parts[0].lower()
+    if first_token in _WIN_PYTHON_CMDS and not has_shell_operators:
+        return sys.executable, clean_parts[1:]
+    if first_token in ("cmd", "cmd.exe"):
+        resolved_cmd = shutil.which(clean_parts[0]) or clean_parts[0]
+        return resolved_cmd, clean_parts[1:]
+    if (
+        first_token in SHELL_BUILTINS
+        or has_shell_operators
+        or shutil.which(clean_parts[0]) is None
+    ):
+        cmd_bin = os.environ.get("COMSPEC", "cmd.exe")
+        return cmd_bin, ["/c", *_prepare_windows_shell_tokens(clean_parts)]
+    return clean_parts[0], clean_parts[1:]
+
+
 def resolve_command_args(command: str) -> Tuple[str, List[str]]:
     """
     Intelligently maps a command string into executable binary and arguments
     for safe invocation via asyncio.create_subprocess_exec (Rule 7).
     Dispatches Windows built-in commands (echo, dir, etc.) and pipeline expressions
-    to cmd.exe /c, and standalone executables (python, git, etc.) directly.
+    to cmd.exe /c, and standalone executables (python, powershell, git, etc.) directly.
     """
     import shutil
 
@@ -191,37 +287,20 @@ def resolve_command_args(command: str) -> Tuple[str, List[str]]:
         cmd_bin = os.environ.get("COMSPEC", "cmd.exe") if sys.platform == "win32" else "/bin/sh"
         return cmd_bin, []
 
-    first_token = parts[0].lower()
-    has_shell_operators = any(ch in cmd_clean for ch in ("|", ">", "<", "&", "^" if sys.platform == "win32" else ";"))
-
-    # When posix=False on Windows, shlex retains outer quotes on arguments.
-    # Because subprocess.list2cmdline automatically re-quotes arguments containing spaces,
-    # keeping literal quotes turns Python code strings into string literals or double-quoted args.
-    clean_parts = [
-        tok[1:-1] if (len(tok) >= 2 and ((tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'"))) else tok
-        for tok in parts
-    ]
-
-    # Resolve python/python3 directly to the running Python interpreter to avoid WindowsApps execution alias collisions
-    if first_token in ("python", "python3", "python.exe"):
-        return sys.executable, clean_parts[1:]
+    shell_ops = ("|", ">", "<", "&", "^") if sys.platform == "win32" else ("|", ">", "<", "&", ";")
+    has_shell_operators = _has_unquoted_shell_operators(cmd_clean, shell_ops)
 
     if sys.platform == "win32":
-        if (
-            first_token in SHELL_BUILTINS
-            or has_shell_operators
-            or shutil.which(parts[0]) is None
-        ):
-            cmd_bin = os.environ.get("COMSPEC", "cmd.exe")
-            return cmd_bin, ["/c", cmd_clean]
-        else:
-            return parts[0], parts[1:]
-    else:
-        if has_shell_operators or shutil.which(parts[0]) is None:
-            shell_bin = os.environ.get("SHELL", "/bin/sh")
-            return shell_bin, ["-c", cmd_clean]
-        else:
-            return parts[0], parts[1:]
+        clean_parts = [_strip_outer_quotes(tok) for tok in parts]
+        return _resolve_windows_command_args(clean_parts, has_shell_operators)
+
+    first_token = parts[0].lower()
+    if first_token in _WIN_PYTHON_CMDS and not has_shell_operators:
+        return sys.executable, parts[1:]
+    if has_shell_operators or shutil.which(parts[0]) is None:
+        shell_bin = os.environ.get("SHELL", "/bin/sh")
+        return shell_bin, ["-c", cmd_clean]
+    return parts[0], parts[1:]
 
 
 def _try_windows_shell_start(command: str, cwd: Path) -> Optional[Dict[str, Any]]:
@@ -320,6 +399,23 @@ def _try_windows_shell_start(command: str, cwd: Path) -> Optional[Dict[str, Any]
         "To interact with a website, use browser_interact instead."
     ),
     tags=["terminal", "system", "sandbox"],
+    destructive=True,
+    requires_approval=True,
+    always_loaded=True,
+    purpose="Run Python, PowerShell, or CLI commands as a general composable execution primitive.",
+    capabilities=[
+        "Run Python, PowerShell, git, pip, and CLI utilities",
+        "Create or extract zip/tar archives and compute sha256/md5 checksums",
+        "Transform files programmatically (csv, json, html, text) when no bespoke tool exists",
+    ],
+    use_when=[
+        "A task requires archiving, cryptographic hashing, scripting, or CLI inspection lacking a dedicated 1:1 tool",
+        "Chaining computation or file processing with read_file, write_file, or document tools",
+    ],
+    avoid_when=[
+        "Directly editing UTF-8 source/prose files (prefer read_file/write_file/edit_file)",
+        "Opening GUI desktop apps or interacting with live webpages",
+    ],
 )
 async def execute_command(
     command: str,

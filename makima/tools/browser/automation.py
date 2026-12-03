@@ -7,14 +7,21 @@ Zero-Hardcoding Guarantee: Fully dynamic viewport, zero external heavy dependenc
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
+from makima.core.guardrails import (
+    normalize_domain_allowlist,
+    sanitize_untrusted_html,
+    strip_invisible_text,
+    validate_http_url,
+)
 from makima.tools.registry import tool
 
 logger = logging.getLogger("makima.tools.browser.automation")
@@ -191,14 +198,6 @@ JS_EXTRACT_INTERACTIVE_ELEMENTS = """
 """
 
 
-def _normalize_url(url: str) -> str:
-    """Ensures URL begins with http://, https://, or file://."""
-    clean = url.strip()
-    if not clean.startswith(("http://", "https://", "file://")):
-        clean = f"https://{clean}"
-    return clean
-
-
 # ---------------------------------------------------------------------------
 # Persistent Browser Controller
 # ---------------------------------------------------------------------------
@@ -209,16 +208,100 @@ class BrowserController:
     Enables visible browsing (headless=False) so the user can observe live desktop automation.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        allowed_domains: Optional[List[str]] = None,
+        ignore_https_errors: Optional[bool] = None,
+    ) -> None:
         self._pw: Any | None = None
         self._browser: Any | None = None
         self._context: Any | None = None
         self._page: Any | None = None
-        self._lock = asyncio.Lock()
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
         self._indexed_elements: Dict[int, Dict[str, Any]] = {}
-        self._is_headless = False
+        self._is_headless: bool = False
         self._last_url: str = ""
         self._last_title: str = ""
+        self._allowed_domains: List[str] = []
+        self._ignore_https_errors: bool = False
+        self._load_browser_security_config(
+            allowed_domains=allowed_domains,
+            ignore_https_errors=ignore_https_errors,
+        )
+
+    def _load_browser_security_config(
+        self,
+        *,
+        allowed_domains: Optional[List[str]] = None,
+        ignore_https_errors: Optional[bool] = None,
+    ) -> None:
+        cfg_domains: List[str] = []
+        cfg_ignore_https = False
+        try:
+            from makima.config import get_settings
+            browser_cfg = getattr(getattr(get_settings(), "tools", None), "browser", None)
+            if browser_cfg is not None:
+                cfg_domains = list(getattr(browser_cfg, "allowed_domains", None) or [])
+                cfg_ignore_https = bool(getattr(browser_cfg, "ignore_https_errors", False))
+        except Exception:
+            pass
+
+        domains_source = allowed_domains if allowed_domains is not None else cfg_domains
+        self._allowed_domains = self._normalize_domain_list(domains_source)
+        self._ignore_https_errors = (
+            bool(ignore_https_errors) if ignore_https_errors is not None else cfg_ignore_https
+        )
+
+    def configure_security(
+        self,
+        *,
+        allowed_domains: Optional[List[str]] = None,
+        ignore_https_errors: Optional[bool] = None,
+    ) -> None:
+        """Dynamically updates browser TLS and domain-allowlist policy."""
+        if allowed_domains is not None:
+            self._allowed_domains = self._normalize_domain_list(allowed_domains)
+        if ignore_https_errors is not None:
+            self._ignore_https_errors = bool(ignore_https_errors)
+
+    @staticmethod
+    def _normalize_domain_list(domains: Optional[List[str]]) -> List[str]:
+        return normalize_domain_allowlist(domains)
+
+    def _validate_url(self, raw_url: str, *, allow_blank: bool = False) -> Tuple[bool, str, str]:
+        """Validates scheme (http/https only) and configured allowed_domains."""
+        return validate_http_url(
+            raw_url,
+            allowed_domains=self._allowed_domains,
+            allow_blank=allow_blank,
+        )
+
+    async def _verify_active_page_url(self, page: Any) -> Optional[Dict[str, Any]]:
+        """Enforces post-navigation/post-action URL checks to catch off-allowlist redirects."""
+        current_url = str(getattr(page, "url", "") or "").strip()
+        if not current_url or current_url == "about:blank":
+            return None
+        allowed, normalized_url, err_msg = self._validate_url(current_url, allow_blank=True)
+        if not allowed:
+            logger.warning("Blocked post-navigation URL '%s': %s", current_url, err_msg)
+            self._last_url = ""
+            self._last_title = ""
+            try:
+                await page.goto("about:blank")
+            except Exception:
+                pass
+            return {"success": False, "error": err_msg, "blocked_url": normalized_url}
+        return None
+
+    def _get_lock(self) -> asyncio.Lock:
+        """Lazily returns an asyncio.Lock bound to the currently running event loop."""
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
 
     @property
     def is_active(self) -> bool:
@@ -239,15 +322,7 @@ class BrowserController:
         if not _load_playwright() or async_playwright is None:
             raise RuntimeError("Playwright is not installed in the environment.")
 
-        # Ensure lock belongs to current running event loop
-        try:
-            loop = asyncio.get_running_loop()
-            if self._lock is None or getattr(self._lock, "_loop", None) not in (None, loop):
-                self._lock = asyncio.Lock()
-        except Exception:
-            self._lock = asyncio.Lock()
-
-        async with self._lock:
+        async with self._get_lock():
             if self._page and not self._page.is_closed():
                 if self._browser and hasattr(self._browser, "is_connected") and self._browser.is_connected():
                     return self._page
@@ -285,7 +360,7 @@ class BrowserController:
                 self._context = await self._browser.new_context(
                     user_agent=DEFAULT_USER_AGENT,
                     viewport={"width": 1280, "height": 800},
-                    ignore_https_errors=True,
+                    ignore_https_errors=self._ignore_https_errors,
                 )
 
                 self._page = await self._context.new_page()
@@ -333,7 +408,15 @@ class BrowserController:
 
     async def navigate(self, url: str, wait_until: str = "domcontentloaded", timeout_ms: int = 25000) -> Dict[str, Any]:
         """Navigates to URL and extracts interactive elements."""
-        target_url = _normalize_url(url)
+        allowed, target_url, block_error = self._validate_url(url)
+        if not allowed:
+            logger.warning("Browser navigation blocked for '%s': %s", url, block_error)
+            return {
+                "success": False,
+                "error": block_error,
+                "blocked_url": target_url or url,
+            }
+
         try:
             page = await self.ensure_page(headless=self._is_headless)
         except Exception as exc:
@@ -380,6 +463,10 @@ class BrowserController:
         logger.info("Navigating to %s (timeout=%dms)", target_url, timeout_ms)
         await page.goto(target_url, wait_until=wait_until, timeout=timeout_ms)
         await asyncio.sleep(1.0)  # Allow initial hydration
+
+        redirect_block = await self._verify_active_page_url(page)
+        if redirect_block is not None:
+            return redirect_block
 
         title = await page.title()
         current_url = page.url
@@ -462,6 +549,10 @@ class BrowserController:
                     except Exception:
                         pass
 
+            nav_block = await self._verify_active_page_url(page)
+            if nav_block is not None:
+                return nav_block
+
             # Re-fetch new page state
             new_title = await page.title()
             new_url = page.url
@@ -482,6 +573,9 @@ class BrowserController:
             logger.info("Clicking selector: %s", selector)
             await page.click(selector, timeout=timeout_ms)
             await asyncio.sleep(1.0)
+            nav_block = await self._verify_active_page_url(page)
+            if nav_block is not None:
+                return nav_block
             new_title = await page.title()
             new_url = page.url
             self._last_url = new_url
@@ -544,6 +638,10 @@ class BrowserController:
                 await page.keyboard.press("Enter")
                 await asyncio.sleep(1.0)
 
+            nav_block = await self._verify_active_page_url(page)
+            if nav_block is not None:
+                return nav_block
+
             new_title = await page.title()
             new_url = page.url
             self._last_url = new_url
@@ -566,6 +664,10 @@ class BrowserController:
             if press_enter:
                 await page.press(selector, "Enter")
                 await asyncio.sleep(1.0)
+
+            nav_block = await self._verify_active_page_url(page)
+            if nav_block is not None:
+                return nav_block
 
             new_title = await page.title()
             new_url = page.url
@@ -590,6 +692,9 @@ class BrowserController:
         page = await self.ensure_page(headless=self._is_headless)
         await page.keyboard.press(key)
         await asyncio.sleep(0.5)
+        nav_block = await self._verify_active_page_url(page)
+        if nav_block is not None:
+            return nav_block
         new_title = await page.title()
         self._last_title = new_title
         self._last_url = page.url
@@ -630,133 +735,412 @@ class BrowserController:
     async def get_text(self, max_length: int = 15000, selector: Optional[str] = None) -> Dict[str, Any]:
         """Extracts rendered text content from page body, prioritizing structured product cards, main content, and viewport position."""
         page = await self.ensure_page(headless=self._is_headless)
-        raw_text = ""
+        nav_block = await self._verify_active_page_url(page)
+        if nav_block is not None:
+            return nav_block
+        raw_text: Optional[str] = None
         try:
-            if selector:
-                raw_text = await page.inner_text(selector, timeout=5000)
-            else:
-                raw_text = await page.evaluate(
-                    """() => {
-                        const sections = [];
+            raw_text = await page.evaluate(
+                """() => {
+                    const targetSelector = __MAKIMA_SELECTOR__;
+                    const scrollX = window.scrollX || 0;
+                    const scrollY = window.scrollY || 0;
+                    const vw = window.innerWidth || 1280;
+                    const vh = window.innerHeight || 800;
+                    const hiddenCache = new WeakMap();
 
-                        // 1. Extract structured product detail summary if on a product page (e.g. Amazon/Flipkart DP)
-                        const prodContainer = document.querySelector('#ppd, #centerCol, #dp-container');
-                        const prodScope = prodContainer || document;
-                        const prodTitleEl = prodScope.querySelector('#productTitle, #title, h1');
-                        const addToCartEl = prodScope.querySelector('#add-to-cart-button, #buy-now-button, [name="submit.add-to-cart"]');
-                        if (prodTitleEl && (addToCartEl || prodContainer)) {
-                            const pTitle = (prodTitleEl.innerText || '').trim();
-                            const priceSelectors = [
-                                '#corePriceDisplay_desktop_feature_div .a-price .a-offscreen',
-                                '#corePrice_feature_div .a-price .a-offscreen',
-                                '#priceblock_ourprice',
-                                '#priceblock_dealprice',
-                                '.a-price .a-offscreen'
-                            ];
-                            let priceEl = null;
-                            for (const sel of priceSelectors) {
-                                priceEl = prodScope.querySelector(sel);
-                                if (priceEl) break;
-                            }
-                            const pPrice = priceEl ? (priceEl.innerText || priceEl.textContent || '').trim() : '';
-                            const availEl = prodScope.querySelector('#availability');
-                            const pAvail = availEl ? (availEl.innerText || '').replace(/\\s+/g, ' ').trim() : '';
-                            const cartIdx = addToCartEl ? (addToCartEl.getAttribute('data-makima-idx') || '') : '';
-                            sections.push(
-                                `[ACTIVE PRODUCT PAGE]\\nTitle: ${pTitle}` +
-                                (pPrice ? `\\nLive Price: ${pPrice}` : '') +
-                                (pAvail ? `\\nAvailability: ${pAvail}` : '') +
-                                (cartIdx ? `\\nAdd-to-Cart Button Mark Index: [${cartIdx}]` : (addToCartEl ? `\\nAdd-to-Cart Selector: #${addToCartEl.id || 'add-to-cart-button'}` : ''))
-                            );
-                        }
+                    const hasTransparentColor = (el) => {
+                        if (!el || el.nodeType !== 1) return false;
+                        const style = window.getComputedStyle(el);
+                        if (!style || !style.color) return false;
+                        const col = style.color.trim().toLowerCase();
+                        if (col === 'transparent') return true;
+                        const m = col.match(/^rgba\\(\\s*\\d+\\s*,\\s*\\d+\\s*,\\s*\\d+\\s*,\\s*([0-9.]+)\\s*\\)$/);
+                        return Boolean(m && parseFloat(m[1]) <= 0.01);
+                    };
 
-                        // 2. Extract structured search result cards (e.g. Amazon / e-commerce search grids)
-                        const cards = Array.from(document.querySelectorAll(
-                            '[data-component-type="s-search-result"], [data-asin]:not([data-asin=""])'
-                        ));
-                        const cardLines = [];
-                        for (const card of cards) {
-                            if (cardLines.length >= 25) break;
-                            const titleNode = card.querySelector('h2, [class*="title"], a.a-link-normal span.a-text-normal');
-                            const title = titleNode ? (titleNode.innerText || '').replace(/\\s+/g, ' ').trim() : '';
-                            if (!title || title.length < 5) continue;
-                            const priceNode = card.querySelector('.a-price .a-offscreen, .a-price-whole');
-                            let price = priceNode ? (priceNode.innerText || priceNode.textContent || '').replace(/\\s+/g, ' ').trim() : '';
-                            if (!price) {
-                                const m = (card.innerText || '').match(/₹\\s?[0-9,]+/);
-                                if (m) price = m[0];
-                            }
-                            const linkNode = card.querySelector('h2 a, a.a-link-normal[href*="/dp/"], a[href]');
-                            const markIdx = linkNode ? (linkNode.getAttribute('data-makima-idx') || '') : '';
-                            const href = (linkNode && linkNode.href && /^https?:\\/\\//i.test(linkNode.href)) ? linkNode.href.split('?')[0] : '';
-                            cardLines.push(
-                                `${cardLines.length + 1}. ${title} | Live Price: ${price || 'N/A'}` +
-                                (markIdx ? ` | Click Mark: [${markIdx}]` : '') +
-                                (href ? ` | URL: ${href}` : '')
-                            );
+                    const isElementHidden = (el) => {
+                        if (!el || el.nodeType !== 1) return false;
+                        const tag = el.tagName ? el.tagName.toLowerCase() : '';
+                        if (['script', 'style', 'noscript', 'template', 'svg', 'path', 'iframe', 'object', 'embed'].includes(tag)) {
+                            return true;
                         }
-                        if (cardLines.length > 0) {
-                            sections.push('[STRUCTURED SEARCH RESULTS]\\n' + cardLines.join('\\n'));
+                        if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') {
+                            return true;
                         }
-
-                        const scrollY = window.scrollY || 0;
-                        const vh = window.innerHeight || 800;
-                        // 3. If scrolled down significantly, extract text from elements in/below current viewport
-                        if (scrollY > 150) {
-                            const blocks = [];
-                            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-                            let node;
-                            while ((node = walker.nextNode())) {
-                                const text = (node.nodeValue || '').trim();
-                                if (!text || text.length < 2) continue;
-                                const el = node.parentElement;
-                                if (!el) continue;
-                                const tag = el.tagName ? el.tagName.toLowerCase() : '';
-                                if (['script', 'style', 'noscript', 'svg', 'path'].includes(tag)) continue;
-                                if (el.closest('header, nav, footer, [role="navigation"], #navbar-main, #nav-belt')) continue;
-                                const rect = el.getBoundingClientRect();
-                                if (rect.width === 0 && rect.height === 0) continue;
-                                if (rect.bottom >= -50 && rect.top <= vh * 2.5) {
-                                    blocks.push(text);
+                        if ((el.getAttribute('aria-hidden') || '').toLowerCase() === 'true' || el.hasAttribute('hidden')) {
+                            return true;
+                        }
+                        const style = window.getComputedStyle(el);
+                        if (!style) return false;
+                        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+                            return true;
+                        }
+                        const opacity = parseFloat(style.opacity);
+                        if (!Number.isNaN(opacity) && opacity <= 0) {
+                            return true;
+                        }
+                        const fontSize = parseFloat(style.fontSize);
+                        if (!Number.isNaN(fontSize) && fontSize <= 0) {
+                            return true;
+                        }
+                        if (style.clip && style.clip !== 'auto') {
+                            const cm = style.clip.match(/rect\\(\\s*([^,\\s]+)[,\\s]+([^,\\s]+)[,\\s]+([^,\\s]+)[,\\s]+([^)\\s]+)\\s*\\)/i);
+                            if (cm) {
+                                const top = parseFloat(cm[1]);
+                                const right = parseFloat(cm[2]);
+                                const bottom = parseFloat(cm[3]);
+                                const left = parseFloat(cm[4]);
+                                if ((!Number.isNaN(right) && !Number.isNaN(left) && right <= left) ||
+                                    (!Number.isNaN(bottom) && !Number.isNaN(top) && bottom <= top)) {
+                                    return true;
                                 }
                             }
-                            if (blocks.length > 0) {
-                                sections.push(blocks.join('\\n'));
-                                return sections.join('\\n\\n');
+                        }
+                        const cp = (style.clipPath || '').trim().toLowerCase();
+                        if (cp && cp !== 'none') {
+                            if (/^inset\\(\\s*(?:100%|50%)(?:\\s+(?:100%|50%))*\\s*\\)/.test(cp) ||
+                                /^circle\\(\\s*0+(?:\\.0+)?(?:px|%|em|rem)?(?:\\s+at|\\s*\\))/.test(cp) ||
+                                /^ellipse\\(\\s*0+(?:\\.0+)?(?:px|%|em|rem)?/.test(cp)) {
+                                return true;
+                            }
+                            const im = cp.match(/^inset\\(([^)]+)\\)/);
+                            if (im) {
+                                const vals = im[1].trim().split(/\\s+/).map(v => v.endsWith('%') ? parseFloat(v) : NaN);
+                                if (vals.length === 1 && vals[0] >= 50) return true;
+                                if (vals.length === 2 && (vals[0] >= 50 || vals[1] >= 50)) return true;
+                                if (vals.length === 3 && ((vals[0] + vals[2]) >= 100 || vals[1] >= 50)) return true;
+                                if (vals.length === 4 && ((vals[0] + vals[2]) >= 100 || (vals[1] + vals[3]) >= 100)) return true;
+                            }
+                            if (cp.startsWith('polygon(') && cp.endsWith(')')) {
+                                const inner = cp.slice(8, -1).trim();
+                                const pts = inner.split(',').map(pt => pt.trim().split(/\\s+/).map(v => parseFloat(v)));
+                                if (pts.length >= 3 && pts.every(p => p.length >= 2 && !Number.isNaN(p[0]) && !Number.isNaN(p[1]))) {
+                                    const xs = pts.map(p => p[0]);
+                                    const ys = pts.map(p => p[1]);
+                                    if (Math.max(...xs) <= Math.min(...xs) || Math.max(...ys) <= Math.min(...ys)) {
+                                        return true;
+                                    }
+                                }
                             }
                         }
+                        const tr = (style.transform || '').trim().toLowerCase();
+                        if (tr && tr !== 'none') {
+                            if (/scale(?:3d|x|y)?\\(\\s*0(?:\\.0+)?(?:\\s*,|\\s*\\))/.test(tr)) {
+                                return true;
+                            }
+                            const mm = tr.match(/^matrix\\(([^)]+)\\)/);
+                            if (mm) {
+                                const nums = mm[1].split(',').map(x => parseFloat(x.trim()));
+                                if (nums.length >= 4 && ((nums[0] === 0 && nums[1] === 0) || (nums[2] === 0 && nums[3] === 0))) {
+                                    return true;
+                                }
+                            }
+                            const m3 = tr.match(/^matrix3d\\(([^)]+)\\)/);
+                            if (m3) {
+                                const nums = m3[1].split(',').map(x => parseFloat(x.trim()));
+                                if (nums.length === 16 && (
+                                    (nums[0] === 0 && nums[1] === 0 && nums[2] === 0) ||
+                                    (nums[4] === 0 && nums[5] === 0 && nums[6] === 0)
+                                )) {
+                                    return true;
+                                }
+                            }
+                        }
+                        const textIndent = parseFloat(style.textIndent);
+                        if (!Number.isNaN(textIndent) && textIndent <= -500) {
+                            return true;
+                        }
+                        if (style.display !== 'contents') {
+                            const rect = el.getBoundingClientRect();
+                            const ov = (style.overflow || '').toLowerCase();
+                            const ovx = (style.overflowX || '').toLowerCase();
+                            const ovy = (style.overflowY || '').toLowerCase();
+                            const isClippedOverflow = ov === 'hidden' || ov === 'clip' || ovx === 'hidden' || ovx === 'clip' || ovy === 'hidden' || ovy === 'clip';
+                            if (isClippedOverflow && (rect.width <= 0 || rect.height <= 0)) {
+                                return true;
+                            }
+                            if (rect.right + scrollX < 0 || rect.bottom + scrollY < 0 ||
+                                (rect.width > 0 && rect.right + scrollX <= 0) ||
+                                (rect.height > 0 && rect.bottom + scrollY <= 0)) {
+                                return true;
+                            }
+                            if (rect.left + scrollX >= Math.max(vw * 5, 8000) && vw <= 4000) {
+                                return true;
+                            }
+                            if (style.position === 'fixed' && (rect.right <= 0 || rect.bottom <= 0 || rect.left >= vw || rect.top >= vh)) {
+                                return true;
+                            }
+                            if (style.position !== 'fixed' && (rect.width > 0 || rect.height > 0)) {
+                                let anc = el.parentElement;
+                                while (anc && anc.nodeType === 1 && anc !== document.documentElement) {
+                                    const as = window.getComputedStyle(anc);
+                                    if (as && as.display !== 'contents') {
+                                        const aov = (as.overflow || '').toLowerCase();
+                                        const aovx = (as.overflowX || '').toLowerCase();
+                                        const aovy = (as.overflowY || '').toLowerCase();
+                                        const clipX = aov === 'hidden' || aov === 'clip' || aovx === 'hidden' || aovx === 'clip';
+                                        const clipY = aov === 'hidden' || aov === 'clip' || aovy === 'hidden' || aovy === 'clip';
+                                        if (clipX || clipY) {
+                                            const ar = anc.getBoundingClientRect();
+                                            if (clipX && ar.width > 0 && (rect.right <= ar.left || rect.left >= ar.right)) {
+                                                return true;
+                                            }
+                                            if (clipY && ar.height > 0 && (rect.bottom <= ar.top || rect.top >= ar.bottom)) {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                    anc = anc.parentElement;
+                                }
+                            }
+                        }
+                        return false;
+                    };
 
-                        // 4. Otherwise prioritize main content containers over global nav/header/footer noise
-                        const mainSelectors = [
-                            '#ppd', '#centerCol', '#dp-container', '#search',
-                            'main', '[role="main"]', 'article', '#content'
+                    const hasHiddenAncestor = (el) => {
+                        let cur = el;
+                        while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
+                            let cached = hiddenCache.get(cur);
+                            if (cached === undefined) {
+                                cached = isElementHidden(cur);
+                                hiddenCache.set(cur, cached);
+                            }
+                            if (cached) return true;
+                            cur = cur.parentElement;
+                        }
+                        return false;
+                    };
+
+                    const BLOCK_TAGS = new Set([
+                        'address', 'article', 'aside', 'blockquote', 'dd', 'details', 'dialog', 'div',
+                        'dl', 'dt', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2',
+                        'h3', 'h4', 'h5', 'h6', 'header', 'hgroup', 'hr', 'li', 'main', 'nav', 'ol',
+                        'p', 'pre', 'section', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul'
+                    ]);
+
+                    const extractCloneText = (root) => {
+                        if (!root) return '';
+                        if (!root.childNodes || root.childNodes.length === 0) {
+                            if (root.getAttribute && root.getAttribute('data-makima-transparent') === '1') {
+                                return '';
+                            }
+                            return (root.innerText || root.textContent || '').trim();
+                        }
+                        const parts = [];
+                        const walk = (node, inPre, inTransparent) => {
+                            if (!node) return;
+                            if (node.nodeType === 3) {
+                                if (inTransparent) return;
+                                const raw = node.nodeValue || '';
+                                if (inPre) {
+                                    if (raw) parts.push(raw);
+                                } else {
+                                    const norm = raw.replace(/\\s+/g, ' ');
+                                    if (norm === ' ') {
+                                        if (parts.length > 0 && !/\\s$/.test(parts[parts.length - 1])) {
+                                            parts.push(' ');
+                                        }
+                                    } else if (norm) {
+                                        parts.push(norm);
+                                    }
+                                }
+                                return;
+                            }
+                            if (node.nodeType !== 1) return;
+                            const tag = node.tagName ? node.tagName.toLowerCase() : '';
+                            if (tag === 'br') {
+                                parts.push('\\n');
+                                return;
+                            }
+                            const isBlock = BLOCK_TAGS.has(tag);
+                            if (isBlock && parts.length > 0 && !parts[parts.length - 1].endsWith('\\n')) {
+                                parts.push('\\n');
+                            }
+                            const nextPre = inPre || tag === 'pre';
+                            const nextTransparent = Boolean(node.getAttribute && node.getAttribute('data-makima-transparent') === '1');
+                            for (const child of node.childNodes) {
+                                walk(child, nextPre, nextTransparent);
+                            }
+                            if (isBlock && parts.length > 0 && !parts[parts.length - 1].endsWith('\\n')) {
+                                parts.push('\\n');
+                            }
+                        };
+                        walk(root, false, Boolean(root.getAttribute && root.getAttribute('data-makima-transparent') === '1'));
+                        return parts
+                            .join('')
+                            .replace(/[ \\t]+\\n/g, '\\n')
+                            .replace(/\\n[ \\t]+/g, '\\n')
+                            .replace(/\\n{3,}/g, '\\n\\n')
+                            .trim();
+                    };
+
+                    const extractVisibleFromClone = (rootEl, stripChrome) => {
+                        if (!rootEl || hasHiddenAncestor(rootEl)) return '';
+                        const toUnmarkHidden = [];
+                        const toUnmarkTrans = [];
+                        try {
+                            if (hasTransparentColor(rootEl)) {
+                                rootEl.setAttribute('data-makima-transparent', '1');
+                                toUnmarkTrans.push(rootEl);
+                            }
+                            const liveEls = rootEl.querySelectorAll('*');
+                            for (const el of liveEls) {
+                                if (isElementHidden(el)) {
+                                    el.setAttribute('data-makima-hidden', '1');
+                                    toUnmarkHidden.push(el);
+                                } else if (hasTransparentColor(el)) {
+                                    el.setAttribute('data-makima-transparent', '1');
+                                    toUnmarkTrans.push(el);
+                                }
+                            }
+                            const clone = rootEl.cloneNode(true);
+                            const dropSelector = stripChrome
+                                ? '[data-makima-hidden="1"], [aria-hidden="true"], [hidden], input[type="hidden"], header, nav, footer, script, style, noscript, template, svg, iframe, object, embed, [role="navigation"], #navbar-main, #nav-belt'
+                                : '[data-makima-hidden="1"], [aria-hidden="true"], [hidden], input[type="hidden"], script, style, noscript, template, svg, iframe, object, embed';
+                            clone.querySelectorAll(dropSelector).forEach(e => e.remove());
+                            return extractCloneText(clone);
+                        } finally {
+                            for (const el of toUnmarkHidden) {
+                                el.removeAttribute('data-makima-hidden');
+                            }
+                            for (const el of toUnmarkTrans) {
+                                el.removeAttribute('data-makima-transparent');
+                            }
+                        }
+                    };
+
+                    if (targetSelector) {
+                        const targetEl = document.querySelector(targetSelector);
+                        if (!targetEl) return null;
+                        return extractVisibleFromClone(targetEl, false);
+                    }
+
+                    const sections = [];
+
+                    // 1. Extract structured product detail summary if on a product page (e.g. Amazon/Flipkart DP)
+                    const prodContainer = document.querySelector('#ppd, #centerCol, #dp-container');
+                    const prodScope = prodContainer || document;
+                    const prodTitleEl = prodScope.querySelector('#productTitle, #title, h1');
+                    const addToCartEl = prodScope.querySelector('#add-to-cart-button, #buy-now-button, [name="submit.add-to-cart"]');
+                    if (prodTitleEl && (addToCartEl || prodContainer)) {
+                        const pTitle = (prodTitleEl.innerText || '').trim();
+                        const priceSelectors = [
+                            '#corePriceDisplay_desktop_feature_div .a-price .a-offscreen',
+                            '#corePrice_feature_div .a-price .a-offscreen',
+                            '#priceblock_ourprice',
+                            '#priceblock_dealprice',
+                            '.a-price .a-offscreen'
                         ];
-                        for (const sel of mainSelectors) {
-                            const container = document.querySelector(sel);
-                            if (container && container.innerText && container.innerText.trim().length > 80) {
-                                sections.push(container.innerText.trim());
+                        let priceEl = null;
+                        for (const sel of priceSelectors) {
+                            priceEl = prodScope.querySelector(sel);
+                            if (priceEl) break;
+                        }
+                        const pPrice = priceEl ? (priceEl.innerText || priceEl.textContent || '').trim() : '';
+                        const availEl = prodScope.querySelector('#availability');
+                        const pAvail = availEl ? (availEl.innerText || '').replace(/\\s+/g, ' ').trim() : '';
+                        const cartIdx = addToCartEl ? (addToCartEl.getAttribute('data-makima-idx') || '') : '';
+                        sections.push(
+                            `[ACTIVE PRODUCT PAGE]\\nTitle: ${pTitle}` +
+                            (pPrice ? `\\nLive Price: ${pPrice}` : '') +
+                            (pAvail ? `\\nAvailability: ${pAvail}` : '') +
+                            (cartIdx ? `\\nAdd-to-Cart Button Mark Index: [${cartIdx}]` : (addToCartEl ? `\\nAdd-to-Cart Selector: #${addToCartEl.id || 'add-to-cart-button'}` : ''))
+                        );
+                    }
+
+                    // 2. Extract structured search result cards (e.g. Amazon / e-commerce search grids)
+                    const cards = Array.from(document.querySelectorAll(
+                        '[data-component-type="s-search-result"], [data-asin]:not([data-asin=""])'
+                    ));
+                    const cardLines = [];
+                    for (const card of cards) {
+                        if (cardLines.length >= 25) break;
+                        const titleNode = card.querySelector('h2, [class*="title"], a.a-link-normal span.a-text-normal');
+                        const title = titleNode ? (titleNode.innerText || '').replace(/\\s+/g, ' ').trim() : '';
+                        if (!title || title.length < 5) continue;
+                        const priceNode = card.querySelector('.a-price .a-offscreen, .a-price-whole');
+                        let price = priceNode ? (priceNode.innerText || priceNode.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+                        if (!price) {
+                            const m = (card.innerText || '').match(/₹\\s?[0-9,]+/);
+                            if (m) price = m[0];
+                        }
+                        const linkNode = card.querySelector('h2 a, a.a-link-normal[href*="/dp/"], a[href]');
+                        const markIdx = linkNode ? (linkNode.getAttribute('data-makima-idx') || '') : '';
+                        const href = (linkNode && linkNode.href && /^https?:\\/\\//i.test(linkNode.href)) ? linkNode.href.split('?')[0] : '';
+                        cardLines.push(
+                            `${cardLines.length + 1}. ${title} | Live Price: ${price || 'N/A'}` +
+                            (markIdx ? ` | Click Mark: [${markIdx}]` : '') +
+                            (href ? ` | URL: ${href}` : '')
+                        );
+                    }
+                    if (cardLines.length > 0) {
+                        sections.push('[STRUCTURED SEARCH RESULTS]\\n' + cardLines.join('\\n'));
+                    }
+
+                    // 3. If scrolled down significantly, extract text from elements in/below current viewport
+                    if (scrollY > 150) {
+                        const blocks = [];
+                        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                        let node;
+                        while ((node = walker.nextNode())) {
+                            const text = (node.nodeValue || '').trim();
+                            if (!text || text.length < 2) continue;
+                            const el = node.parentElement;
+                            if (!el) continue;
+                            if (el.closest('header, nav, footer, [role="navigation"], #navbar-main, #nav-belt')) continue;
+                            if (hasHiddenAncestor(el) || hasTransparentColor(el)) continue;
+                            const rect = el.getBoundingClientRect();
+                            if (rect.width === 0 && rect.height === 0) continue;
+                            if (rect.bottom >= -50 && rect.top <= vh * 2.5) {
+                                blocks.push(text);
+                            }
+                        }
+                        if (blocks.length > 0) {
+                            sections.push(blocks.join('\\n'));
+                            return sections.join('\\n\\n');
+                        }
+                    }
+
+                    // 4. Otherwise prioritize main content containers over global nav/header/footer noise
+                    const mainSelectors = [
+                        '#ppd', '#centerCol', '#dp-container', '#search',
+                        'main', '[role="main"]', 'article', '#content'
+                    ];
+                    for (const sel of mainSelectors) {
+                        const containers = document.querySelectorAll(sel);
+                        for (const container of containers) {
+                            const containerText = extractVisibleFromClone(container, false);
+                            if (containerText.length > 80) {
+                                sections.push(containerText);
                                 return sections.join('\\n\\n');
                             }
                         }
-                        const clone = document.body.cloneNode(true);
-                        clone.querySelectorAll('header, nav, footer, script, style, noscript, svg, [role="navigation"], #navbar-main, #nav-belt').forEach(e => e.remove());
-                        sections.push((clone.innerText || document.body.innerText || '').trim());
-                        return sections.join('\\n\\n');
-                    }"""
-                )
+                    }
+                    sections.push(extractVisibleFromClone(document.body, true));
+                    return sections.join('\\n\\n');
+                }""".replace("__MAKIMA_SELECTOR__", json.dumps(selector))
+            )
+            if raw_text is None and selector:
+                raw_text = await page.inner_text(selector, timeout=5000)
         except Exception:
             try:
-                raw_text = await page.inner_text("body", timeout=5000)
+                if selector:
+                    raw_text = await page.inner_text(selector, timeout=5000)
+                else:
+                    raw_text = await page.inner_text("body", timeout=5000)
             except Exception:
-                raw_text = await page.content()
+                raw_text = sanitize_untrusted_html(await page.content())
 
-        cleaned_text = re.sub(r"\n{3,}", "\n\n", (raw_text or "").strip())
+        raw_text = raw_text or ""
+
+        cleaned_text = re.sub(r"\n{3,}", "\n\n", strip_invisible_text(raw_text).strip())
         is_truncated = False
         if len(cleaned_text) > max_length:
             cleaned_text = cleaned_text[:max_length] + "\n... [Use scroll or selector for more]"
             is_truncated = True
 
-        title = await page.title()
+        title = strip_invisible_text(await page.title()).strip()
         current_url = page.url
         if title:
             self._last_title = title
@@ -774,14 +1158,7 @@ class BrowserController:
 
     async def close(self) -> Dict[str, Any]:
         """Closes the browser session cleanly."""
-        try:
-            loop = asyncio.get_running_loop()
-            if self._lock is None or getattr(self._lock, "_loop", None) not in (None, loop):
-                self._lock = asyncio.Lock()
-        except Exception:
-            self._lock = asyncio.Lock()
-
-        async with self._lock:
+        async with self._get_lock():
             await self._cleanup_internal()
 
         logger.info("Browser session closed cleanly.")
@@ -838,6 +1215,17 @@ class _ProactorBrowserProxy:
 
     def get_active_context_summary(self) -> str:
         return self._bridge.real_controller.get_active_context_summary()
+
+    def configure_security(
+        self,
+        *,
+        allowed_domains: Optional[List[str]] = None,
+        ignore_https_errors: Optional[bool] = None,
+    ) -> None:
+        self._bridge.real_controller.configure_security(
+            allowed_domains=allowed_domains,
+            ignore_https_errors=ignore_https_errors,
+        )
 
     async def ensure_page(self, headless: bool = False) -> Any:
         return await self._bridge.run_coro(self._bridge.real_controller.ensure_page(headless=headless))
@@ -926,6 +1314,7 @@ async def close_browser_controller() -> None:
         "application, operating-system setting, or media-session control."
     ),
     tags=["web", "browser", "automation", "interactive", "sota"],
+    always_loaded=True,
     purpose="Operate the active browser and interact with websites.",
     capabilities=[
         "Navigate to a URL and inspect the current page.",
@@ -949,7 +1338,7 @@ async def close_browser_controller() -> None:
     side_effect="Navigates and interacts with the current browser session; it does not terminate native applications.",
 )
 async def browser_interact(
-    action: str,
+    action: Literal["navigate", "get_elements", "click", "type", "press_key", "scroll", "screenshot", "get_text", "close"],
     url: Optional[str] = None,
     index: Optional[int] = None,
     selector: Optional[str] = None,

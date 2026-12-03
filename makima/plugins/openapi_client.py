@@ -15,8 +15,8 @@ import json
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urljoin
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import quote, urljoin
 
 import httpx
 
@@ -107,7 +107,7 @@ class OpenAPIClient:
         return self._http_client
 
     def _cache_key(self, method: str, url: str, params: Optional[Dict[str, Any]]) -> str:
-        serialized = f"{method}:{url}:{sorted(params.items()) if params else ''}"
+        serialized = f"{method}:{url}:{json.dumps(params or {}, sort_keys=True, default=str)}"
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
     def get_cached(self, method: str, url: str, params: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -192,27 +192,43 @@ class OpenAPIClient:
                 tool_name = f"{clean_plugin}_{clean_op}"
                 description = operation.get("summary") or operation.get("description") or f"{method.upper()} {path_template}"
 
-                # Build input schema
-                parameters = operation.get("parameters", [])
+                # Build input schema (merge path-level and operation-level parameters)
+                raw_path_params = path_item.get("parameters", [])
+                raw_op_params = operation.get("parameters", [])
+                merged_params: Dict[Tuple[str, str], Dict[str, Any]] = {}
+                for source_list in (raw_path_params, raw_op_params):
+                    if not isinstance(source_list, list):
+                        continue
+                    for param in source_list:
+                        if not isinstance(param, dict):
+                            continue
+                        resolved_param = _resolve_schema(param, components) if "$ref" in param else param
+                        p_name = resolved_param.get("name")
+                        if not p_name:
+                            continue
+                        p_in = str(resolved_param.get("in") or "query").lower()
+                        merged_params[(p_in, str(p_name))] = resolved_param
+
+                parameters = list(merged_params.values())
                 request_body = operation.get("requestBody", {})
                 properties: Dict[str, Any] = {}
                 required: List[str] = []
+                param_locations: Dict[str, str] = {}
+                body_prop_names: Set[str] = set()
+                raw_body_fallback = False
 
-                if isinstance(parameters, list):
-                    for param in parameters:
-                        if not isinstance(param, dict):
-                            continue
-                        p_name = param.get("name")
-                        if not p_name:
-                            continue
-                        p_desc = param.get("description", "")
-                        p_schema = _resolve_schema(param.get("schema", {}), components)
-                        properties[p_name] = {
-                            "type": p_schema.get("type", "string"),
-                            "description": p_desc or f"Parameter '{p_name}'",
-                        }
-                        if param.get("required"):
-                            required.append(p_name)
+                for param in parameters:
+                    p_name = str(param["name"])
+                    p_in = str(param.get("in") or "query").lower()
+                    param_locations[p_name] = p_in
+                    p_desc = param.get("description", "")
+                    p_schema = _resolve_schema(param.get("schema", {}), components)
+                    properties[p_name] = {
+                        "type": p_schema.get("type", "string"),
+                        "description": p_desc or f"{p_in.capitalize()} parameter '{p_name}'",
+                    }
+                    if param.get("required") and p_name not in required:
+                        required.append(p_name)
 
                 # If requestBody JSON schema is present
                 if isinstance(request_body, dict):
@@ -222,11 +238,13 @@ class OpenAPIClient:
                     if isinstance(body_schema, dict) and "properties" in body_schema:
                         for b_prop, b_spec in body_schema["properties"].items():
                             properties[b_prop] = _resolve_schema(b_spec, components)
+                            body_prop_names.add(str(b_prop))
                         for req_prop in body_schema.get("required", []):
                             if req_prop not in required:
                                 required.append(req_prop)
                     elif body_schema.get("type") == "object":
                         properties["body"] = {"type": "object", "description": "JSON request body"}
+                        raw_body_fallback = True
 
                 param_schema = {
                     "type": "object",
@@ -240,17 +258,20 @@ class OpenAPIClient:
                     _method=method.upper(),
                     _path_template=path_template,
                     _base_url=base_url,
-                    _params_def=parameters,
+                    _param_locations=dict(param_locations),
+                    _body_prop_names=frozenset(body_prop_names),
+                    _raw_body_fallback=raw_body_fallback,
                     **kwargs: Any,
                 ) -> str:
                     args = dict(arguments or {})
                     args.update(kwargs)
 
-                    # Interpolate path params
+                    # Interpolate path params and dispatch query/header/cookie/body by OpenAPI "in"
                     resolved_path = _path_template
                     query_params: Dict[str, Any] = {}
                     body_data: Dict[str, Any] = {}
                     headers: Dict[str, str] = {}
+                    cookies: Dict[str, str] = {}
 
                     # Apply Authentication
                     auth_type = self.manifest.auth_type
@@ -265,21 +286,36 @@ class OpenAPIClient:
                     elif auth_type == "basic" and token:
                         headers["Authorization"] = f"Basic {token}"
 
-                    # Categorize args
+                    # Categorize args honoring OpenAPI parameter "in" location
                     for key, val in args.items():
+                        location = _param_locations.get(key)
                         placeholder = f"{{{key}}}"
-                        if placeholder in resolved_path:
-                            resolved_path = resolved_path.replace(placeholder, str(val))
+                        if location == "path" or (location is None and placeholder in resolved_path):
+                            resolved_path = resolved_path.replace(placeholder, quote(str(val), safe=""))
+                        elif location == "query":
+                            query_params[key] = val
+                        elif location == "header":
+                            headers[str(key)] = str(val)
+                        elif location == "cookie":
+                            cookies[str(key)] = str(val)
+                        elif _raw_body_fallback and key == "body" and isinstance(val, dict):
+                            body_data.update(val)
+                        elif key in _body_prop_names:
+                            body_data[key] = val
+                        elif _method in ("GET", "DELETE", "HEAD"):
+                            query_params[key] = val
                         else:
-                            if _method in ("GET", "DELETE"):
-                                query_params[key] = val
-                            else:
-                                body_data[key] = val
+                            body_data[key] = val
 
                     url = urljoin(f"{_base_url}/", resolved_path.lstrip("/"))
+                    cache_context: Dict[str, Any] = {
+                        "query": query_params,
+                        "headers": {k: headers[k] for k in sorted(headers) if _param_locations.get(k) == "header"},
+                        "cookies": cookies,
+                    }
 
                     # Check cache for read-only GET calls
-                    cached = self.get_cached(_method, url, query_params)
+                    cached = self.get_cached(_method, url, cache_context)
                     if cached is not None:
                         logger.debug("Cache HIT for %s %s", _method, url)
                         return cached
@@ -291,7 +327,9 @@ class OpenAPIClient:
                             "headers": headers,
                             "params": query_params if query_params else None,
                         }
-                        if _method in ("POST", "PUT", "PATCH") and body_data:
+                        if cookies:
+                            req_kwargs["cookies"] = cookies
+                        if _method in ("POST", "PUT", "PATCH", "DELETE") and body_data:
                             req_kwargs["json"] = body_data
 
                         res = await client.request(_method, url, **req_kwargs)
@@ -305,7 +343,7 @@ class OpenAPIClient:
                             formatted = res.text[:MAX_RESPONSE_CHARS]
 
                         # Store in cache
-                        self.set_cached(_method, url, query_params, formatted)
+                        self.set_cached(_method, url, cache_context, formatted)
                         return formatted
 
                     except httpx.TimeoutException:
@@ -327,6 +365,11 @@ class OpenAPIClient:
                     parameters_schema=param_schema,
                     is_async=True,
                     parallel_safe=is_read_only,
+                    read_only=is_read_only,
+                    destructive=not is_read_only,
+                    idempotent=method.lower() in ("get", "head", "put", "delete"),
+                    open_world=True,
+                    requires_approval=not is_read_only,
                 )
                 registry.register_tool(tool)
                 loaded.append(tool_name)

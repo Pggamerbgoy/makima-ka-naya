@@ -5,29 +5,74 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+import secrets
 import time
-from typing import Any, Dict, List, Optional
+import uuid
+from typing import Any, Dict, Optional, Set, Tuple
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from makima.core.engine import HermesAgentEngine
 from makima.provider.adapters.base import ProviderResponse
-from makima.runtime import build_engine, build_registry, load_session_messages
+from makima.runtime import (
+    build_engine,
+    build_registry,
+    filter_poisoned_history,
+    load_session_messages,
+    rehydrate_session_store_messages,
+)
 from makima.tools.registry import ToolRegistry
-from makima.tools.selection import ToolExecutionGateway
+from makima.tools.selection import ToolExecutionGateway, classify_tool_risk
 
 logger = logging.getLogger("makima.api.ws")
 router = APIRouter()
 
+pending_permissions: Dict[str, asyncio.Future[bool]] = {}
+_background_tasks: Set[asyncio.Task] = set()
+
+
+def _is_destructive_tool(name: str, args: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True if the tool name or serialized arguments require interactive HITL approval."""
+    return bool(classify_tool_risk(name, args).get("requires_approval"))
+
+
+def validate_ws_security(websocket: WebSocket) -> Tuple[bool, str]:
+    """Validate allowed UI origin and optional MAKIMA_REQUIRE_WS_TOKEN auth token."""
+    origin = websocket.headers.get("origin", "").rstrip("/")
+    allowed_origins = {
+        o.strip().rstrip("/").lower()
+        for o in getattr(websocket.app.state, "allowed_ui_origins", [])
+        if isinstance(o, str) and o.strip()
+    }
+    if origin and origin.lower() not in allowed_origins:
+        return False, "Origin is not allowed for this local Makima instance."
+
+    require_token = os.getenv("MAKIMA_REQUIRE_WS_TOKEN", "").strip().lower() in {"1", "true", "yes", "on"}
+    if require_token:
+        expected = os.getenv("MAKIMA_AUTH_TOKEN", "")
+        auth_header = websocket.headers.get("authorization", "").strip()
+        bearer_token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+        provided = websocket.query_params.get("token") or websocket.headers.get("x-makima-token") or bearer_token
+        if not expected or not provided or not secrets.compare_digest(provided, expected):
+            return False, "Valid WebSocket authentication token required."
+
+    return True, ""
+
+
+def _nested_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    nested = payload.get("payload")
+    return nested if isinstance(nested, dict) else {}
+
 
 def _task_id(payload: Dict[str, Any]) -> str:
-    value = payload.get("task_id") or payload.get("payload", {}).get("task_id")
-    return str(value or f"task_{int(time.time() * 1000)}")
+    value = payload.get("task_id") or _nested_payload(payload).get("task_id")
+    return str(value or f"task_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}")
 
 
 def _session_id(payload: Dict[str, Any], store: Any) -> str:
-    value = payload.get("session_id") or payload.get("payload", {}).get("session_id")
+    value = payload.get("session_id") or _nested_payload(payload).get("session_id")
     if value:
         session_id = str(value)[:160]
         if store.get_session(session_id):
@@ -42,7 +87,18 @@ def _session_id(payload: Dict[str, Any], store: Any) -> str:
         except Exception:
             pass
         return session_id
-    return str(store.create_session(str(payload.get("title") or "New session")).get("id"))
+    try:
+        created = store.create_session(str(payload.get("title") or "New session"))
+        created_id = created.get("id") if isinstance(created, dict) else None
+        if created_id:
+            return str(created_id)
+    except Exception as exc:
+        # A local/read-only or temporarily locked session database must not
+        # strand the WebSocket task before it can emit tool/approval events.
+        # Continue with an in-memory correlation id and let persistence recover
+        # on the next writable turn.
+        logger.warning("Session creation unavailable; using ephemeral WebSocket session: %s", exc)
+    return f"ws_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
 
 
 def _attachment_context(payload: Dict[str, Any]) -> str:
@@ -77,10 +133,9 @@ def _attachment_context(payload: Dict[str, Any]) -> str:
 @router.websocket("/ws")
 async def websocket_bridge(websocket: WebSocket) -> None:
     """Serve the Makima event stream without blocking the receive loop."""
-    origin = websocket.headers.get("origin", "").rstrip("/")
-    allowed_origins = set(getattr(websocket.app.state, "allowed_ui_origins", []))
-    if origin and origin not in allowed_origins:
-        await websocket.close(code=1008, reason="Origin is not allowed for this local Makima instance.")
+    allowed, reason = validate_ws_security(websocket)
+    if not allowed:
+        await websocket.close(code=1008, reason=reason)
         return
     await websocket.accept()
     engine: Optional[HermesAgentEngine] = getattr(websocket.app.state, "engine", None)
@@ -91,6 +146,7 @@ async def websocket_bridge(websocket: WebSocket) -> None:
     )
     session_store = getattr(websocket.app.state, "session_store", None)
     running: Dict[str, asyncio.Task[Any]] = {}
+    conn_perms: set[str] = set()
     send_lock = asyncio.Lock()
     connection_session_id: Optional[str] = None
 
@@ -105,9 +161,13 @@ async def websocket_bridge(websocket: WebSocket) -> None:
 
     async def run_message(payload: Dict[str, Any], current_task_id: str) -> None:
         nonlocal engine, connection_session_id
-        req_session_id = payload.get("session_id") or payload.get("payload", {}).get("session_id")
+        nested = _nested_payload(payload)
+        req_session_id = payload.get("session_id") or nested.get("session_id")
         if req_session_id:
-            current_session_id = str(req_session_id)[:160]
+            if session_store:
+                current_session_id = _session_id(payload, session_store)
+            else:
+                current_session_id = str(req_session_id)[:160]
             connection_session_id = current_session_id
         elif connection_session_id:
             current_session_id = connection_session_id
@@ -126,7 +186,7 @@ async def websocket_bridge(websocket: WebSocket) -> None:
 
         content = payload.get("content")
         if content is None:
-            content = payload.get("payload", {}).get("text", "")
+            content = nested.get("text", "")
         content = str(content).strip()
         attachment_context = _attachment_context(payload)
         if attachment_context:
@@ -139,11 +199,6 @@ async def websocket_bridge(websocket: WebSocket) -> None:
             session_store.add_message(current_session_id, user_message_id, "user", content, metadata={"operation": payload.get("operation", "send")})
 
         session_messages = None
-        _POISON_PREFIXES = (
-            "Makima could not complete this task.",
-            "Task cancelled.",
-            "[MAX_TURNS_EXCEEDED]",
-        )
 
         # 1. Primary: Rehydrate rich history (with tool calls and tool results) from EpisodicMemory
         if engine and engine.episodic_memory is not None and current_session_id:
@@ -154,13 +209,7 @@ async def websocket_bridge(websocket: WebSocket) -> None:
                     current_prompt=content,
                 )
                 if episodic_msgs:
-                    filtered_msgs = []
-                    for m in episodic_msgs:
-                        if m.role == "assistant" and any(str(m.content or "").startswith(p) for p in _POISON_PREFIXES):
-                            if filtered_msgs and filtered_msgs[-1].role == "user":
-                                filtered_msgs.pop()
-                            continue
-                        filtered_msgs.append(m)
+                    filtered_msgs = filter_poisoned_history(episodic_msgs)
                     if filtered_msgs and filtered_msgs[-1].role == "user" and filtered_msgs[-1].content == content:
                         filtered_msgs.pop()
                     session_messages = filtered_msgs
@@ -171,32 +220,11 @@ async def websocket_bridge(websocket: WebSocket) -> None:
         if session_messages is None and session_store:
             stored = session_store.get_session(current_session_id)
             if stored:
-                from makima.provider.adapters.base import Message
-                filtered_msgs = []
-                for item in stored.get("messages", []):
-                    role = item.get("role", "user")
-                    if role not in {"user", "assistant"}:
-                        continue
-                    msg_content = str(item.get("content") or "").strip()
-                    if not msg_content:
-                        continue
-                    meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-                    if role == "assistant" and (
-                        meta.get("error")
-                        or meta.get("cancelled")
-                        or any(msg_content.startswith(p) for p in _POISON_PREFIXES)
-                    ):
-                        if filtered_msgs and filtered_msgs[-1].role == "user":
-                            filtered_msgs.pop()
-                        continue
-                    filtered_msgs.append(Message(role=role, content=msg_content))
-                    if role == "assistant":
-                        tool_trace = meta.get("tool_trace")
-                        if isinstance(tool_trace, list) and tool_trace:
-                            trace_str = "; ".join(str(t) for t in tool_trace[:8] if t)
-                            if trace_str:
-                                filtered_msgs.append(Message(role="system", content=f"[System Telemetry: Prior turn executed {trace_str}]"))
-                session_messages = filtered_msgs
+                session_messages = rehydrate_session_store_messages(
+                    stored.get("messages", []),
+                    allowed_roles=("user", "assistant"),
+                    strip_empty=True,
+                )
                 if session_messages and session_messages[-1].role == "user" and session_messages[-1].content == content:
                     session_messages.pop()
 
@@ -228,12 +256,19 @@ async def websocket_bridge(websocket: WebSocket) -> None:
                 elif res.get("url") or res.get("current_url"):
                     u = str(res.get("url") or res.get("current_url"))[:100]
                     status = f"ok(url={u})"
-            elif isinstance(res, str) and (res.startswith("[TOOL_FAILED") or res.startswith("[TOOL_DISABLED")):
+            elif isinstance(res, str) and (
+                res.startswith("[TOOL_FAILED")
+                or res.startswith("[TOOL_DISABLED")
+                or res.startswith("[TOOL_PERMISSION_DENIED")
+                or res.startswith("[TOOL_APPROVAL_DENIED")
+                or res.startswith("[GUARDRAIL_BLOCKED")
+                or res.startswith("[IDEMPOTENCY_CONFLICT")
+            ):
                 status = res[:80]
             return f"{name}({arg_summary}) -> {status}"
 
         async def ws_tool_executor(name: str, args: Dict[str, Any]) -> Any:
-            call_id = f"call_{int(time.time() * 1000)}"
+            call_id = f"call_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
             start_ts = time.time()
             stage_display = f"Executing {name}..."
             if name == "browser_interact":
@@ -260,9 +295,53 @@ async def websocket_bridge(websocket: WebSocket) -> None:
             executed_steps.append(step_entry)
 
             await send({"type": "tool_call", "id": call_id, "name": name, "arguments": args}, current_task_id)
+
+            async def ws_approval_handler(
+                tool_name: str,
+                tool_args: Dict[str, Any],
+                risk_info: Dict[str, Any],
+            ) -> bool:
+                perm_id = f"perm_{uuid.uuid4().hex[:12]}"
+                loop = asyncio.get_running_loop()
+                fut: asyncio.Future[bool] = loop.create_future()
+                pending_permissions[perm_id] = fut
+                conn_perms.add(perm_id)
+                step_entry["status"] = "awaiting_approval"
+                step_entry["permission_id"] = perm_id
+                await send({
+                    "type": "permission_request",
+                    "permission_id": perm_id,
+                    "call_id": call_id,
+                    "tool": tool_name,
+                    "arguments": _safe_serialize(tool_args or {}),
+                    "risk_level": risk_info.get("risk_level"),
+                    "reason": risk_info.get("reason"),
+                    "task_id": current_task_id,
+                }, current_task_id)
+                await send({
+                    "type": "status",
+                    "stage": f"Waiting for user approval to execute {tool_name}...",
+                    "tool": tool_name,
+                }, current_task_id)
+                try:
+                    approved_choice = bool(await asyncio.wait_for(fut, timeout=120.0))
+                except asyncio.TimeoutError:
+                    approved_choice = False
+                finally:
+                    pending_permissions.pop(perm_id, None)
+                    conn_perms.discard(perm_id)
+                if approved_choice:
+                    step_entry["status"] = "running"
+                    await send({"type": "status", "stage": stage_display, "tool": tool_name}, current_task_id)
+                return approved_choice
+
             await send({"type": "status", "stage": stage_display, "tool": name}, current_task_id)
             try:
-                result: Any = await execution_gateway.execute(name, args)
+                result = await execution_gateway.execute(
+                    name,
+                    args,
+                    approval_handler=ws_approval_handler,
+                )
             except Exception as err:
                 result = f"[TOOL_FAILED: {name}] {type(err).__name__}: {str(err)}"
             try:
@@ -273,7 +352,14 @@ async def websocket_bridge(websocket: WebSocket) -> None:
             duration_ms = int((time.time() - start_ts) * 1000)
             is_err = False
             err_text: Optional[str] = None
-            if isinstance(result, str) and (result.startswith("[TOOL_FAILED") or result.startswith("[TOOL_DISABLED")):
+            if isinstance(result, str) and (
+                result.startswith("[TOOL_FAILED")
+                or result.startswith("[TOOL_DISABLED")
+                or result.startswith("[TOOL_PERMISSION_DENIED")
+                or result.startswith("[TOOL_APPROVAL_DENIED")
+                or result.startswith("[GUARDRAIL_BLOCKED")
+                or result.startswith("[IDEMPOTENCY_CONFLICT")
+            ):
                 is_err = True
                 err_text = result[:120]
             elif isinstance(result, dict) and (result.get("success") is False or result.get("error")):
@@ -369,7 +455,7 @@ async def websocket_bridge(websocket: WebSocket) -> None:
                 )
             await send({"type": "status", "stage": "completed", "latency_ms": result.latency_ms}, current_task_id)
         except asyncio.CancelledError:
-            if executed_steps and executed_steps[-1].get("status") == "running":
+            if executed_steps and executed_steps[-1].get("status") in ("running", "awaiting_approval"):
                 executed_steps[-1]["status"] = "failed"
                 executed_steps[-1]["error"] = "Cancelled by client"
             try:
@@ -389,7 +475,7 @@ async def websocket_bridge(websocket: WebSocket) -> None:
             raise
         except Exception as run_exc:
             logger.error("Error during agent execution: %s", run_exc, exc_info=True)
-            if executed_steps and executed_steps[-1].get("status") == "running":
+            if executed_steps and executed_steps[-1].get("status") in ("running", "awaiting_approval"):
                 executed_steps[-1]["status"] = "failed"
                 executed_steps[-1]["error"] = str(run_exc)[:200]
             if session_store:
@@ -435,7 +521,7 @@ async def websocket_bridge(websocket: WebSocket) -> None:
             if msg_type == "ping":
                 await send({"type": "pong", "timestamp": time.time()})
             elif msg_type == "cancel_task":
-                cancel_id = str(payload.get("task_id") or payload.get("payload", {}).get("task_id") or "")
+                cancel_id = str(payload.get("task_id") or _nested_payload(payload).get("task_id") or "")
                 task = running.get(cancel_id)
                 if not task and len(running) == 1:
                     cancel_id, task = next(iter(running.items()))
@@ -443,6 +529,21 @@ async def websocket_bridge(websocket: WebSocket) -> None:
                     task.cancel()
                 else:
                     await send({"type": "task_cancelled", "reason": "task_not_running"}, cancel_id or None)
+            elif msg_type == "permission_response":
+                perm_id = str(payload.get("permission_id") or payload.get("id") or "").strip()
+                if not perm_id or perm_id not in conn_perms:
+                    await send({"type": "error", "message": "Unknown or unauthorized permission_id for this connection."})
+                    continue
+                raw_allowed = payload.get("allowed", False)
+                allowed_choice = (
+                    raw_allowed
+                    if isinstance(raw_allowed, bool)
+                    else str(raw_allowed).strip().lower() in {"1", "true", "yes"}
+                )
+                fut = pending_permissions.pop(perm_id, None)
+                conn_perms.discard(perm_id)
+                if fut and not fut.done():
+                    fut.set_result(allowed_choice)
             elif msg_type == "user_message":
                 current_task_id = _task_id(payload)
                 previous = running.get(current_task_id)
@@ -450,13 +551,26 @@ async def websocket_bridge(websocket: WebSocket) -> None:
                     await send({"type": "error", "message": "task_id is already running"}, current_task_id)
                     continue
                 new_task = asyncio.create_task(run_message(payload, current_task_id))
+                _background_tasks.add(new_task)
+                new_task.add_done_callback(_background_tasks.discard)
                 running[current_task_id] = new_task
                 active_set = getattr(websocket.app.state, "active_tasks", None)
                 if active_set is not None:
                     active_set.add(new_task)
             else:
-                await send({"type": "error", "message": f"Unsupported message type '{msg_type}'. Expected 'user_message', 'cancel_task', or 'ping'."})
+                await send({
+                    "type": "error",
+                    "message": (
+                        f"Unsupported message type '{msg_type}'. "
+                        "Expected 'user_message', 'cancel_task', 'permission_response', or 'ping'."
+                    ),
+                })
     finally:
+        for pid in list(conn_perms):
+            fut = pending_permissions.pop(pid, None)
+            if fut and not fut.done():
+                fut.set_result(False)
+        conn_perms.clear()
         # Note: In-flight agent tasks are decoupled from transient browser disconnects (e.g. back button / refresh).
         # They continue running in the background and persist their completed message to SessionStore.
         # Explicit cancel is handled via 'cancel_task' or lifespan shutdown.

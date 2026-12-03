@@ -4,7 +4,7 @@
 > **Routing**: Dynamic Zero-Cost Pareto Frontier Router.  
 > **Automation**: Native Microsoft UI Automation (UIA) & Set-of-Marks (SoM) visual grounding without vision.  
 > **Voice**: Native Gemini 3.8 Live Bidirectional Audio with hardware barge-in (Zero TTS).  
-> **Test Status**: **21/21 Test Suites + 10s Continuous Desktop Benchmark Passed (100% Exit Code 0)**.
+> **Test Status**: **Offline pytest regression & contract suites + quarantined live suites in `tests/live/`**.
 
 ---
 
@@ -37,7 +37,7 @@
 5. **Self-Improving Skills & Dual-Tier Memory (`makima/memory/` & `makima/skills/`)**:
    - **Tier 1**: Human-inspectable `MEMORY.md` and `USER.md` prompt injection.
    - **Tier 2**: Async SQLite WAL database via `aiosqlite` with FTS5 full-text keyword retrieval.
-   - **Skills Engine**: Dynamic scanner of `~/.makima/skills/**/*.md` with `@tool save_learned_skill` enabling autonomous skill authoring.
+   - **Skills Engine**: Dynamic scanner of `~/.makima/skills/**/*.md` for curated Markdown procedures injected when relevant.
 
 6. **Multi-Platform Messaging Gateway Daemon (`makima/gateway/`)**:
    - Single supervisor daemon (`makima gateway run`) supporting Telegram, Discord, WhatsApp, and Email.
@@ -57,7 +57,9 @@ makima_v2/
 ├── configs/
 │   └── settings.yaml             # Master system configuration
 ├── docs/
-│   ├── SYSTEM_GUIDE.md           # Comprehensive technical architecture & guide
+│   ├── ARCHITECTURE.md           # System runtime & safety boundary architecture
+│   ├── DATA_FLOW.md              # End-to-end call-graphs and data flows
+│   ├── OSWORLD_MAKIMA.md         # OSWorld / Daytona benchmark contract guide
 │   └── DEVLOG.md                 # Engineering decision & tradeoff log
 ├── makima/
 │   ├── api/                      # FastAPI server & real-time WebSocket bridge
@@ -84,7 +86,6 @@ makima_v2/
 │   │   └── adapters/             # Provider implementations (Gemini, OpenAI-compatible, Ollama)
 │   ├── skills/                   # Self-improving skills engine
 │   │   ├── loader.py             # Dynamic YAML frontmatter markdown loader
-│   │   └── synthesizer.py        # Autonomous skill writer tool
 │   ├── tools/                    # Modular toolsets with @tool auto-discovery
 │   │   ├── browser/              # HTTP web search & Playwright automation
 │   │   ├── desktop/              # Zero-Vision Microsoft UI Automation (UIA) tools
@@ -98,8 +99,7 @@ makima_v2/
 │       ├── audio_io.py           # Low-latency SoundDevice PCM streaming & playback
 │       ├── controller.py         # LiveVoiceController with instant barge-in
 │       └── gemini_live.py        # Gemini 3.8 Live bidirectional audio WebSocket stream
-├── tests/                        # 21 Standalone verification test suites
-└── TODO.md                       # Master implementation checklist
+└── tests/                        # Offline CI & consolidated pytest suites (+ tests/live/ for live tests)
 ```
 
 ---
@@ -161,24 +161,14 @@ python -m makima.cli.main overlay
 
 ## 🧪 Verification & Regression Testing
 
-### 1. Run Complete Automated Smoke Suite
+### 1. Run Complete Offline Automated Test Suite
 ```powershell
-python -m pytest tests/test_smoke.py
+python -m pytest -q
 ```
 
-### 2. Run All 21 Standalone Subsystem Verification Suites
+### 2. Run Live / GUI / Hardware Tests Explicitly (excluded from default pytest)
 ```powershell
-python -c "import subprocess, sys, pathlib; sys.exit(0 if all(subprocess.run([sys.executable, str(f)]).returncode == 0 for f in sorted(pathlib.Path('tests').glob('verify_*.py'))) else 1)"
+python -m pytest tests/live -q
 ```
 
-### 3. Run Continuous 10-Second Physical Desktop Benchmark
-```powershell
-python tests/test_scenario_benchmark.py
-```
-
-### 4. Run Live User Capability Verification Suite
-```powershell
-python tests/test_capabilities_live.py
-```
-
-For in-depth architectural details, call-graphs, and data flows, refer to [`docs/SYSTEM_GUIDE.md`](docs/SYSTEM_GUIDE.md), [`docs/DATA_FLOW.md`](docs/DATA_FLOW.md), [`docs/WORKFLOW.md`](docs/WORKFLOW.md), and [`docs/DEVLOG.md`](docs/DEVLOG.md).
+For in-depth architectural details, call-graphs, and data flows, refer to [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/DATA_FLOW.md`](docs/DATA_FLOW.md), [`docs/OSWORLD_MAKIMA.md`](docs/OSWORLD_MAKIMA.md), and [`docs/DEVLOG.md`](docs/DEVLOG.md).

@@ -1,7 +1,7 @@
 """
 Makima Sentinel — Habit Pattern Detector.
 Architectural Pattern: Daily cron job that reads observations.jsonl, finds
-3-day confirmed patterns, and writes HABITS.json. Feeds ImplicitPreferenceLearner.
+3-day confirmed patterns and writes HABITS.json for later review.
 Runs at 3 AM daily via APScheduler cron trigger.
 """
 
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -60,7 +61,7 @@ def _load_observations(obs_path: Path) -> List[Dict[str, Any]]:
 
 def _build_habit_id(weekday: str, hour: int, process: str) -> str:
     """Stable, filesystem-safe ID for a habit pattern."""
-    clean_proc = process.replace(".exe", "").replace(" ", "_").lower()
+    clean_proc = re.sub(r"\.exe$", "", process, flags=re.IGNORECASE).replace(" ", "_").lower()
     return f"{weekday[:3].lower()}_{hour:02d}h_{clean_proc}"
 
 
@@ -79,7 +80,7 @@ def _app_label(process: str) -> str:
         "pycharm64.exe": "PyCharm",
         "idea64.exe": "IntelliJ",
     }
-    return labels.get(process.lower(), process.replace(".exe", ""))
+    return labels.get(process.lower(), re.sub(r"\.exe$", "", process, flags=re.IGNORECASE))
 
 
 # ---------------------------------------------------------------------------
@@ -89,7 +90,8 @@ def _app_label(process: str) -> str:
 async def run_habit_analysis() -> Dict[str, Any]:
     """
     Reads observations.jsonl, detects confirmed habits (≥3 distinct days),
-    writes HABITS.json, and feeds ImplicitPreferenceLearner.
+    and writes HABITS.json. Persisting a habit to USER.md is a model decision
+    made through the memory tools, not an automatic side effect of analysis.
     Called by APScheduler daily at 3:00 AM.
     """
     data_dir = _get_data_dir()
@@ -145,16 +147,20 @@ async def run_habit_analysis() -> Dict[str, Any]:
     # 30 days me ek specific weekday max ~4.3 baar aata hai
     max_possible_weekday_occurrences = max(1.0, MAX_AGE_DAYS / 7.0)
 
-    # Read rejection_log from proactive_state.json if available
+    # Read rejection_log from sentinel_state.json (falling back to legacy proactive_state.json)
     rejections: Dict[str, int] = defaultdict(int)
-    proactive_state_path = data_dir / "proactive_state.json"
-    if proactive_state_path.exists():
+    sentinel_state_path = data_dir / "sentinel_state.json"
+    legacy_state_path = data_dir / "proactive_state.json"
+    state_file = sentinel_state_path if sentinel_state_path.exists() else legacy_state_path
+    if state_file.exists():
         try:
-            p_state = json.loads(proactive_state_path.read_text(encoding="utf-8"))
-            for entry in p_state.get("rejection_log", []):
-                h_id = entry.get("habit_id")
-                if h_id:
-                    rejections[h_id] += 1
+            p_state = json.loads(state_file.read_text(encoding="utf-8"))
+            if isinstance(p_state, dict):
+                for entry in p_state.get("rejection_log", []):
+                    if isinstance(entry, dict):
+                        h_id = entry.get("habit_id")
+                        if h_id:
+                            rejections[h_id] += 1
         except Exception:
             pass
 
@@ -196,6 +202,7 @@ async def run_habit_analysis() -> Dict[str, Any]:
         "habits": confirmed,
     }
     try:
+        habits_path.parent.mkdir(parents=True, exist_ok=True)
         habits_path.write_text(
             json.dumps(habits_data, indent=2, ensure_ascii=False),
             encoding="utf-8",
@@ -205,28 +212,7 @@ async def run_habit_analysis() -> Dict[str, Any]:
         logger.error("HabitEngine: Failed to write HABITS.json: %s", exc)
         return {"habits_confirmed": 0, "analyzed": len(observations), "error": str(exc)}
 
-    # -----------------------------------------------------------------------
-    # Feed ImplicitPreferenceLearner — only if habits are newly confirmed
-    # -----------------------------------------------------------------------
-    if confirmed:
-        _feed_preference_learner(confirmed, data_dir)
-
     return {"habits_confirmed": len(confirmed), "analyzed": len(observations)}
-
-
-def _feed_preference_learner(habits: List[Dict[str, Any]], data_dir: Path) -> None:
-    """
-    Translates confirmed habits into USER.md preference entries via
-    ImplicitPreferenceLearner.ingest_habits() — non-blocking, best-effort.
-    """
-    try:
-        from makima.memory.reflection import ImplicitPreferenceLearner
-        from makima.memory.state import StateMemory
-
-        learner = ImplicitPreferenceLearner(state_memory=StateMemory())
-        learner.ingest_habits(data_dir / "HABITS.json")
-    except Exception as exc:
-        logger.debug("HabitEngine: Could not feed ImplicitPreferenceLearner: %s", exc)
 
 
 def load_habits(data_dir: Optional[Path] = None) -> List[Dict[str, Any]]:

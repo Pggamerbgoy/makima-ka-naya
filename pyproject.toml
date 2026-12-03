@@ -24,6 +24,9 @@ dependencies = [
     "concurrent-log-handler>=0.9.29; sys_platform == 'win32'",
     "pywin32>=308; sys_platform == 'win32'",
     "pywinpty>=2.0.14; sys_platform == 'win32'",
+    "pywinauto>=0.6.9; sys_platform == 'win32'",
+    "winrt-Windows.Media.Control>=3.2.1; sys_platform == 'win32'",
+    "pycaw>=20240210; sys_platform == 'win32'",
     "pyautogui>=0.9.54",
 
     # Model Providers & Routing (Free-Tier & Zero-Cost First)
@@ -55,8 +58,14 @@ dependencies = [
     "python-docx>=1.1.2",
     "python-pptx>=1.0.2",
     "pdfplumber>=0.11.4",
+    "pypdf>=5.0.0",
     "reportlab>=4.2.0",
     "youtube-transcript-api>=1.2.4",
+    "youtube-search-python>=1.6.6",
+
+    # Local Windows integrations
+    "AppOpener>=1.7",
+    "watchdog>=4.0.0",
 
     # Voice & Audio (NO edge-tts — Zero-TTS mandate, Gemini Live only)
     "sounddevice>=0.5.1",
@@ -90,4 +99,9 @@ dev-dependencies = ["pytest", "ruff", "mypy"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+    "ignore:'_UnionGenericAlias' is deprecated and slated for removal in Python 3.17:DeprecationWarning:google\\.genai\\.types",
+]
+norecursedirs = ["live", "__pycache__", ".*", "dist", "node_modules"]
 

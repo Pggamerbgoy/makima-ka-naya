@@ -6,9 +6,9 @@ Zero-Hardcoding Guarantee: Token dynamically acquired from environment / setting
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional, Union
 
@@ -51,7 +51,6 @@ class TelegramAdapter(BaseAdapter):
         super().__init__(security_manager=security_manager, engine=engine)
         self._token = token or self._resolve_token()
         self._app: Optional[Application] = None
-        self._polling_task: Optional[asyncio.Task] = None
 
     @property
     def name(self) -> str:
@@ -99,6 +98,67 @@ class TelegramAdapter(BaseAdapter):
         return app
 
     # -----------------------------------------------------------------------
+    # Group Mention & Markdown Helpers
+    # -----------------------------------------------------------------------
+
+    def _require_mention_in_groups(self) -> bool:
+        try:
+            settings = get_settings()
+            return bool(settings.gateway.platforms.telegram.require_mention_in_groups)
+        except Exception:
+            return True
+
+    @staticmethod
+    def _is_group_chat(update: Update) -> bool:
+        chat = getattr(update, "effective_chat", None)
+        chat_type = getattr(chat, "type", None) if chat is not None else None
+        return isinstance(chat_type, str) and chat_type.lower() in ("group", "supergroup")
+
+    @staticmethod
+    def _is_bot_mentioned_or_replied(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str = "") -> bool:
+        bot = getattr(context, "bot", None)
+        bot_id = getattr(bot, "id", None) if bot is not None else None
+        bot_username = getattr(bot, "username", None) if bot is not None else None
+
+        msg = getattr(update, "effective_message", None)
+        if msg is not None:
+            reply_to = getattr(msg, "reply_to_message", None)
+            if reply_to is not None and isinstance(bot_id, int):
+                reply_user = getattr(reply_to, "from_user", None)
+                if getattr(reply_user, "id", None) == bot_id:
+                    return True
+
+        if isinstance(bot_username, str) and bot_username.strip():
+            mention_token = f"@{bot_username.strip().lower()}"
+            if mention_token in (text or "").lower():
+                return True
+
+        return False
+
+    @staticmethod
+    def _strip_bot_mention(text: str, context: ContextTypes.DEFAULT_TYPE) -> str:
+        bot = getattr(context, "bot", None)
+        bot_username = getattr(bot, "username", None) if bot is not None else None
+        if isinstance(bot_username, str) and bot_username.strip():
+            return re.sub(rf"@{re.escape(bot_username.strip())}\b", "", text, flags=re.IGNORECASE).strip()
+        return text
+
+    @staticmethod
+    async def _send_markdown_safe(
+        bot: Any,
+        chat_id: Union[str, int],
+        text: str,
+    ) -> Any:
+        try:
+            return await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=telegram.constants.ParseMode.MARKDOWN,
+            )
+        except Exception:
+            return await bot.send_message(chat_id=chat_id, text=text)
+
+    # -----------------------------------------------------------------------
     # Handler Implementations (Public for direct testability & wire invocation)
     # -----------------------------------------------------------------------
 
@@ -126,11 +186,7 @@ class TelegramAdapter(BaseAdapter):
                 f"Your Telegram ID: `{user_id}`"
             )
 
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=welcome_text,
-            parse_mode=telegram.constants.ParseMode.MARKDOWN,
-        )
+        await self._send_markdown_safe(context.bot, chat_id, welcome_text)
 
     async def handle_pair_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handles /pair <code> command: validates pairing code against security manager."""
@@ -190,6 +246,11 @@ class TelegramAdapter(BaseAdapter):
         chat_id = update.effective_chat.id
         raw_text = update.effective_message.text or ""
 
+        if self._is_group_chat(update) and self._require_mention_in_groups():
+            if not self._is_bot_mentioned_or_replied(update, context, raw_text):
+                return
+            raw_text = self._strip_bot_mention(raw_text, context) or raw_text
+
         # Ingest into InboxManager for zero-cost priority classification & unified storage
         try:
             from makima.gateway.inbox import get_inbox_manager
@@ -198,7 +259,10 @@ class TelegramAdapter(BaseAdapter):
                 sender_id=user_id,
                 sender_name=update.effective_user.first_name or user_id,
                 content=raw_text,
-                metadata={"chat_id": chat_id, "username": update.effective_user.username or ""},
+                metadata={
+                    "chat_id": chat_id,
+                    "username": update.effective_user.username if isinstance(getattr(update.effective_user, "username", None), str) else "",
+                },
             )
         except Exception as exc:
             logger.debug(f"Failed to ingest Telegram message into InboxManager: {exc}")
@@ -245,6 +309,10 @@ class TelegramAdapter(BaseAdapter):
         user_id = str(update.effective_user.id)
         chat_id = update.effective_chat.id
 
+        if self._is_group_chat(update) and self._require_mention_in_groups():
+            if not self._is_bot_mentioned_or_replied(update, context):
+                return
+
         if not self.security_manager.is_user_authorized("telegram", user_id):
             await context.bot.send_message(
                 chat_id=chat_id,
@@ -265,6 +333,11 @@ class TelegramAdapter(BaseAdapter):
 
         user_id = str(update.effective_user.id)
         chat_id = update.effective_chat.id
+        caption_text = update.effective_message.caption or ""
+
+        if self._is_group_chat(update) and self._require_mention_in_groups():
+            if not self._is_bot_mentioned_or_replied(update, context, caption_text):
+                return
 
         if not self.security_manager.is_user_authorized("telegram", user_id):
             await context.bot.send_message(
@@ -274,7 +347,7 @@ class TelegramAdapter(BaseAdapter):
             )
             return
 
-        caption = update.effective_message.caption or "Analyze this image."
+        caption = self._strip_bot_mention(caption_text, context) or "Analyze this image."
         await context.bot.send_message(
             chat_id=chat_id,
             text=f"📷 Image received: '{caption}'. Vision analysis is being processed.",
@@ -344,11 +417,13 @@ class TelegramAdapter(BaseAdapter):
             return
 
         logger.info("Stopping Telegram adapter...")
-        if self._app.updater and self._app.updater.running:
-            await self._app.updater.stop()
-        if self._app.running:
-            await self._app.stop()
-        await self._app.shutdown()
-        self._is_connected = False
+        try:
+            if self._app.updater and self._app.updater.running:
+                await self._app.updater.stop()
+            if self._app.running:
+                await self._app.stop()
+            await self._app.shutdown()
+        finally:
+            self._is_connected = False
         logger.info("Telegram adapter stopped.")
 

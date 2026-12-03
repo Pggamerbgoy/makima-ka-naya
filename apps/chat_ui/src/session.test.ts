@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { clearSession, loadSession, saveSession } from './session';
+import { clearSession, generateChatTitle, loadSession, saveSession } from './session';
 import { DEFAULT_SETTINGS } from './types';
 
 describe('session persistence', () => {
@@ -42,5 +42,34 @@ describe('session persistence', () => {
     expect(loaded.messages[0].id).toBe('1');
     expect(loaded.messages[1].id).toBe('3');
     expect(loaded.messages[1].pending).toBe(false);
+  });
+});
+
+describe('generateChatTitle (ChatGPT/Gemini style auto-titling)', () => {
+  it('handles empty or blank prompts gracefully', () => {
+    expect(generateChatTitle('')).toBe('New conversation');
+    expect(generateChatTitle('   ')).toBe('New conversation');
+  });
+
+  it('strips polite conversational boilerplate and capitalizes cleanly', () => {
+    const title = generateChatTitle('Please write a Python script for web scraping');
+    expect(title).toContain('Python Script');
+  });
+
+  it('preserves action verbs like inspect or audit', () => {
+    const title = generateChatTitle('Inspect the local repository structure and active tools');
+    expect(title).toContain('Inspect');
+    expect(title).toContain('Repository Structure');
+  });
+
+  it('preserves uppercase technical acronyms like API, UI, LLM', () => {
+    const title = generateChatTitle('How do I build a REST API with JSON response?');
+    expect(title).toContain('REST API');
+    expect(title).toContain('JSON');
+  });
+
+  it('maps simple short greetings to quick inquiry', () => {
+    expect(generateChatTitle('hello')).toBe('Quick inquiry');
+    expect(generateChatTitle('hi')).toBe('Quick inquiry');
   });
 });

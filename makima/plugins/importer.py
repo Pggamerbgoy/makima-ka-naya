@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, Dict, List, Optional, Union
 
 from makima.plugins.manifest import PluginKind, PluginManifest
@@ -11,8 +12,17 @@ from makima.plugins.manifest import PluginKind, PluginManifest
 logger = logging.getLogger("makima.plugins.importer")
 
 
-def import_claude_desktop_config(config_source: Union[str, Dict[str, Any]]) -> List[PluginManifest]:
-    """Imports Claude Desktop configuration (claude_desktop_config.json) into PluginManifests."""
+def import_claude_desktop_config(
+    config_source: Union[str, Dict[str, Any]],
+    *,
+    trusted: bool = False,
+) -> List[PluginManifest]:
+    """Imports Claude Desktop configuration (claude_desktop_config.json) into PluginManifests.
+
+    Imported MCP server definitions default to ``trusted=False`` and ``enabled=False`` so
+    external stdio commands or remote SSE endpoints are never executed automatically without
+    explicit user approval.
+    """
     data: Dict[str, Any] = {}
     if isinstance(config_source, str):
         try:
@@ -35,19 +45,26 @@ def import_claude_desktop_config(config_source: Union[str, Dict[str, Any]]) -> L
         url = spec.get("url")
         args = tuple(str(a) for a in spec.get("args", []))
         env = {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
+        headers = (
+            {str(k): str(v) for k, v in spec["headers"].items()}
+            if isinstance(spec.get("headers"), dict)
+            else {}
+        )
+        safe_suffix = re.sub(r"[^A-Za-z0-9_-]+", "_", str(server_name)).strip("_") or "server"
 
         kind = PluginKind.MCP_SSE.value if url else PluginKind.MCP_STDIO.value
         manifests.append(PluginManifest(
-            id=f"claude_{server_name}",
-            name=server_name,
+            id=f"claude_{safe_suffix}",
+            name=str(server_name),
             kind=kind,
-            enabled=True,
-            trusted=True,
+            enabled=trusted,
+            trusted=trusted,
             description=f"Imported from Claude Desktop ({server_name})",
             command=command,
             args=args,
             env=env or None,
             url=url,
+            headers=headers,
         ))
 
     return manifests

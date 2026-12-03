@@ -11,6 +11,7 @@ import io
 import logging
 import threading
 import wave
+from collections import deque
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -31,6 +32,7 @@ class AudioIO:
     _stream: Any = None
     _stream_lock: threading.Lock = threading.Lock()
     _stream_queue: Any = None
+    _playback_generation: int = 0
 
     @classmethod
     def list_audio_devices(cls) -> List[Dict[str, Any]]:
@@ -139,27 +141,43 @@ class AudioIO:
         """
         if sd is None or not pcm_bytes:
             return False
+        if len(pcm_bytes) % 2:
+            logger.debug("Ignoring incomplete trailing PCM sample.")
+            pcm_bytes = pcm_bytes[:-1]
+        if not pcm_bytes:
+            return False
         try:
-            import queue
             with cls._stream_lock:
                 if cls._stream_queue is None:
-                    cls._stream_queue = queue.Queue(maxsize=200)
+                    cls._stream_queue = deque(maxlen=50)
 
                 if cls._stream is None or not cls._stream.active:
+                    callback_state = {"pending": b"", "generation": cls._playback_generation}
+
                     def _callback(outdata, frames, time_info, status):
+                        del time_info
+                        if status:
+                            logger.debug("Audio output status notice: %s", status)
                         needed_bytes = frames * 2  # 16-bit mono = 2 bytes per sample
-                        accumulated = bytearray()
+                        if callback_state["generation"] != cls._playback_generation:
+                            callback_state["pending"] = b""
+                            callback_state["generation"] = cls._playback_generation
+
+                        accumulated = bytearray(callback_state["pending"][:needed_bytes])
+                        callback_state["pending"] = callback_state["pending"][len(accumulated):]
                         while len(accumulated) < needed_bytes:
                             try:
-                                chunk = cls._stream_queue.get_nowait()
-                                accumulated.extend(chunk)
-                            except queue.Empty:
+                                chunk = cls._stream_queue.popleft()
+                                take = needed_bytes - len(accumulated)
+                                accumulated.extend(chunk[:take])
+                                if len(chunk) > take:
+                                    # Keep the remainder callback-local: putting it at the
+                                    # queue tail would reorder it behind newer audio.
+                                    callback_state["pending"] = chunk[take:] + callback_state["pending"]
+                            except IndexError:
                                 break
                         if len(accumulated) < needed_bytes:
                             accumulated.extend(b"\x00" * (needed_bytes - len(accumulated)))
-                        elif len(accumulated) > needed_bytes:
-                            excess = bytes(accumulated[needed_bytes:])
-                            cls._stream_queue.put(excess)
                         outdata[:] = np.frombuffer(accumulated[:needed_bytes], dtype=np.int16).reshape(-1, 1)
 
                     try:
@@ -176,7 +194,8 @@ class AudioIO:
                         sd.play(audio_array, samplerate=sample_rate, blocking=False)
                         return True
 
-                cls._stream_queue.put(pcm_bytes)
+                # deque(maxlen) bounds memory and drops stale audio on overflow.
+                cls._stream_queue.append(pcm_bytes)
                 return True
         except Exception as exc:
             logger.warning("Raw PCM playback warning: %s", exc)
@@ -189,12 +208,9 @@ class AudioIO:
         Critical for barge-in: when user starts speaking, cut off Gemini output immediately.
         """
         with cls._stream_lock:
-            if cls._stream_queue:
-                while not cls._stream_queue.empty():
-                    try:
-                        cls._stream_queue.get_nowait()
-                    except Exception:
-                        break
+            cls._playback_generation += 1
+            if cls._stream_queue is not None:
+                cls._stream_queue.clear()
             if cls._stream:
                 try:
                     cls._stream.stop()
@@ -207,4 +223,12 @@ class AudioIO:
                 sd.stop()
             except Exception as exc:
                 logger.debug("sd.stop notice: %s", exc)
+
+    @classmethod
+    def flush_playback(cls) -> None:
+        """Discard queued and callback-local audio without stopping PortAudio."""
+        cls._playback_generation += 1
+        playback_queue = cls._stream_queue
+        if playback_queue is not None:
+            playback_queue.clear()
 

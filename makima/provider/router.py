@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 from makima.config import BackendConfig, MakimaSettings, get_settings
-from makima.provider.adapters.base import BaseProvider, Message, ProviderResponse
+from makima.provider.adapters.base import BaseProvider, Message, ProviderResponse, ToolCall
 from makima.provider.adapters.gemini import GeminiProvider
 from makima.provider.adapters.openai_compatible import OpenAICompatibleProvider
 from makima.provider.circuit_breaker import CircuitBreaker, CircuitBreakerOpenError
@@ -193,6 +193,20 @@ class ParetoRouter:
         allowed = {str(item).strip().lower() for item in allowed_tasks}
         return str(task).strip().lower() in allowed
 
+    def _is_candidate_available(self, name: str, provider: BaseProvider) -> bool:
+        """
+        Evaluates availability for routing and fallback.
+        BackendConfig treats Ollama as keyless/available, while benchmark runs
+        require an active daemon probe when strict_local_availability=True.
+        """
+        if (
+            self.strict_local_availability
+            and name == "ollama"
+            and not self._ollama_probed_models
+        ):
+            return False
+        return provider.is_available
+
     def get_ranked_candidates(self, task: str = "fast_chat") -> List[ParetoCandidate]:
         """
         Evaluates and ranks candidates compatible with a task cascade using Pareto criteria.
@@ -211,16 +225,7 @@ class ParetoRouter:
             config = provider.config
             metrics = self._metrics.get(name, ProviderMetrics())
             tier_score = self.LATENCY_SCORES.get(config.latency_tier, 2)
-            is_avail = provider.is_available
-            # BackendConfig treats Ollama as keyless/available. Benchmark
-            # runs need a stricter interpretation after the daemon probe,
-            # otherwise a dead local endpoint is selected first.
-            if (
-                self.strict_local_availability
-                and name == "ollama"
-                and not self._ollama_probed_models
-            ):
-                is_avail = False
+            is_avail = self._is_candidate_available(name, provider)
 
             candidate = ParetoCandidate(
                 name=name,
@@ -250,6 +255,50 @@ class ParetoRouter:
 
         raise RuntimeError(f"No providers configured or available for task '{task}'.")
 
+    @staticmethod
+    def _history_has_unsigned_tool_calls(messages: List[Message]) -> bool:
+        """Return True if prior assistant messages contain tool calls lacking Gemini thought_signature."""
+        for msg in messages:
+            if msg.role == "assistant" and getattr(msg, "tool_calls", None):
+                for tc in msg.tool_calls:
+                    if not getattr(tc, "thought_signature", None):
+                        return True
+        return False
+
+    @staticmethod
+    def _adapt_tools_for_provider(
+        provider: BaseProvider,
+        tools: Optional[List[Dict[str, Any]]],
+        tool_metadata: Optional[Dict[str, Any]],
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Adapts active tool schemas per candidate provider (OpenAI strict vs Gemini canonical)."""
+        if not tools or not tool_metadata:
+            return tools
+        adapter_name = str(getattr(getattr(provider, "config", None), "adapter", "") or "").lower()
+        is_gemini = adapter_name == "gemini" or provider.__class__.__name__.lower().startswith("gemini")
+        if hasattr(provider, "_supports_strict_tool_schemas") and callable(provider._supports_strict_tool_schemas):
+            use_strict = bool(provider._supports_strict_tool_schemas())
+        else:
+            base_url = str(getattr(getattr(provider, "config", None), "base_url", "") or "").lower()
+            use_strict = adapter_name == "openai" and (
+                not base_url or "api.openai.com" in base_url or "azure.com" in base_url
+            )
+        adapted: List[Dict[str, Any]] = []
+        for schema in tools:
+            if not isinstance(schema, dict):
+                adapted.append(schema)
+                continue
+            fn = schema.get("function")
+            t_name = fn.get("name") if isinstance(fn, dict) else schema.get("name")
+            meta_obj = tool_metadata.get(str(t_name or "")) if t_name else None
+            if is_gemini and meta_obj is not None and hasattr(meta_obj, "to_gemini_dict"):
+                adapted.append(meta_obj.to_gemini_dict())
+            elif not is_gemini and meta_obj is not None and hasattr(meta_obj, "to_dict"):
+                adapted.append(meta_obj.to_dict(strict=use_strict))
+            else:
+                adapted.append(schema)
+        return adapted
+
     async def execute_with_fallback(
         self,
         task: str,
@@ -260,6 +309,7 @@ class ParetoRouter:
         max_tokens: Optional[int] = None,
         preferred_backend: Optional[str] = None,
         on_chunk: Optional[Callable[[str], Any]] = None,
+        tool_metadata: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> ProviderResponse:
         """
@@ -286,7 +336,7 @@ class ParetoRouter:
                 and self._backend_allowed_for_task(preferred_backend, task)
             ):
                 prov = self._providers[preferred_backend]
-                if prov.is_available:
+                if self._is_candidate_available(preferred_backend, prov):
                     pref_cand = ParetoCandidate(
                         name=preferred_backend,
                         provider=prov,
@@ -305,7 +355,7 @@ class ParetoRouter:
         for rank_idx, (b_name, b_prov) in enumerate(self._providers.items(), start=len(candidates)):
             if (
                 b_name not in seen_names
-                and b_prov.is_available
+                and self._is_candidate_available(b_name, b_prov)
                 and self._backend_allowed_for_task(b_name, task)
             ):
                 extra_available.append(
@@ -339,13 +389,34 @@ class ParetoRouter:
         last_error: Optional[Exception] = None
         cloud_error: Optional[Exception] = None
         prefix_text: str = ""
+        has_unsigned_tc = self._history_has_unsigned_tool_calls(messages)
+        has_non_gemini_fallback = any(
+            c.is_available
+            and c.provider.is_available
+            and getattr(getattr(c.provider, "config", None), "adapter", "") != "gemini"
+            for c in candidates
+        )
 
         for candidate in candidates:
             provider = candidate.provider
             backend_name = candidate.name
             metrics = self._metrics.get(backend_name)
 
-            if not provider.is_available:
+            if not candidate.is_available or not provider.is_available:
+                continue
+
+            # Prevent 400 thought_signature rejections when an OpenAI-compatible model
+            # generated unsigned tool calls on earlier turns and another non-Gemini fallback exists.
+            if (
+                has_unsigned_tc
+                and has_non_gemini_fallback
+                and getattr(getattr(provider, "config", None), "adapter", "") == "gemini"
+                and preferred_backend != backend_name
+            ):
+                logger.debug(
+                    "Skipping Gemini backend '%s' on mid-run fallback because prior tool_calls lack thought_signature.",
+                    backend_name,
+                )
                 continue
 
             # If local Ollama was already probed during initialize() and found offline (0 models),
@@ -375,17 +446,21 @@ class ParetoRouter:
             else:
                 resumed_messages = messages
 
+            candidate_tools = self._adapt_tools_for_provider(provider, tools, tool_metadata)
+
             try:
                 start_time = time.monotonic()
                 if on_chunk and hasattr(provider, "stream"):
                     try:
                         accumulated_parts: List[str] = []
+                        accumulated_reasoning: List[str] = []
+                        accumulated_thought_parts: List[Dict[str, Any]] = []
                         accumulated_tool_calls: List[ToolCall] = []
                         last_finish = "stop"
                         async for chunk in provider.stream(
                             messages=resumed_messages,
                             system_prompt=system_prompt,
-                            tools=tools,
+                            tools=candidate_tools,
                             temperature=temperature,
                             max_tokens=max_tokens,
                             **kwargs,
@@ -395,6 +470,10 @@ class ParetoRouter:
                                 cb = on_chunk(chunk.delta)
                                 if inspect.isawaitable(cb):
                                     await cb
+                            if getattr(chunk, "reasoning_delta", None):
+                                accumulated_reasoning.append(chunk.reasoning_delta)
+                            if getattr(chunk, "thought_parts", None):
+                                accumulated_thought_parts.extend(chunk.thought_parts)
                             if chunk.tool_calls:
                                 accumulated_tool_calls.extend(chunk.tool_calls)
                             if chunk.finish_reason:
@@ -404,12 +483,17 @@ class ParetoRouter:
                             metrics.update_success(elapsed_ms)
                         continuation_text = "".join(accumulated_parts)
                         full_content = prefix_text + continuation_text
+                        reasoning_joined = "".join(accumulated_reasoning)
+                        if not full_content and not accumulated_tool_calls and reasoning_joined.strip():
+                            full_content = reasoning_joined.strip()
                         return ProviderResponse(
                             content=full_content or None,
                             tool_calls=accumulated_tool_calls,
                             finish_reason="tool_calls" if accumulated_tool_calls else last_finish,
                             model=getattr(provider.config, "model", backend_name),
                             latency_ms=elapsed_ms,
+                            reasoning_content=reasoning_joined or None,
+                            thought_parts=accumulated_thought_parts or None,
                         )
                     except NotImplementedError:
                         pass
@@ -430,7 +514,7 @@ class ParetoRouter:
                 response = await provider.generate(
                     messages=resumed_messages,
                     system_prompt=system_prompt,
-                    tools=tools,
+                    tools=candidate_tools,
                     temperature=temperature,
                     max_tokens=max_tokens,
                     **kwargs,
@@ -485,4 +569,3 @@ class ParetoRouter:
                             await res
             except Exception as e:
                 logger.debug(f"Error closing provider '{name}': {e}")
-

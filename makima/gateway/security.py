@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import json
 import logging
-import random
+import secrets
 import string
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +31,9 @@ class GatewaySecurityManager:
     """
 
     DEFAULT_TTL_SECONDS: int = 900  # 15 minutes
+    DEFAULT_MAX_FAILED_ATTEMPTS: int = 5
+    DEFAULT_LOCKOUT_SECONDS: int = 300  # 5 minutes
+    _PAIRING_ALPHABET: str = string.ascii_uppercase + string.digits
 
     def __init__(
         self,
@@ -38,6 +42,8 @@ class GatewaySecurityManager:
         pairing_code_enabled: bool = True,
         storage_path: Optional[Path | str] = None,
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
+        max_failed_attempts: int = DEFAULT_MAX_FAILED_ATTEMPTS,
+        lockout_seconds: int = DEFAULT_LOCKOUT_SECONDS,
     ):
         settings = get_settings()
         gateway_sec = settings.gateway.security
@@ -47,6 +53,8 @@ class GatewaySecurityManager:
         self.allowlist_user_ids: Set[str] = set(str(uid).strip() for uid in configured_ids)
         self.pairing_code_enabled = pairing_code_enabled and gateway_sec.pairing_code_enabled
         self.ttl_seconds = ttl_seconds
+        self.max_failed_attempts = max(1, int(max_failed_attempts))
+        self.lockout_seconds = max(1, int(lockout_seconds))
 
         # Resolve persistent authorized users file path
         if storage_path is not None:
@@ -54,9 +62,12 @@ class GatewaySecurityManager:
         else:
             self.storage_path = (settings.data_dir_path / "security" / "authorized_users.json").resolve()
 
-        # In-memory ephemeral pairing code state
+        # In-memory ephemeral pairing code & brute-force lockout state
+        self._lock = threading.RLock()
         self._active_code: Optional[str] = None
         self._code_expires_at: float = 0.0
+        self._failed_attempts: Dict[str, List[float]] = {}
+        self._locked_until: Dict[str, float] = {}
 
         # In-memory map of paired users: key -> dict metadata
         self._authorized_users: Dict[str, Dict[str, Any]] = {}
@@ -95,14 +106,16 @@ class GatewaySecurityManager:
         Generates a 6-character alphanumeric pairing code (e.g. 'MK-9421' or 'MK-AB72')
         with a 15-minute TTL. Outputs code to host log/console for the owner to pair.
         """
-        # Generate 4 random uppercase alphanumeric digits prefixed by MK-
-        random_suffix = "".join(random.choices(string.ascii_uppercase + string.digits, k=4))
+        # Generate 4 CSPRNG uppercase alphanumeric characters prefixed by MK-
+        random_suffix = "".join(secrets.choice(self._PAIRING_ALPHABET) for _ in range(4))
         code = f"MK-{random_suffix}"
 
-        self._active_code = code
-        self._code_expires_at = time.time() + self.ttl_seconds
+        with self._lock:
+            self._active_code = code
+            self._code_expires_at = time.time() + self.ttl_seconds
+            expires_at = self._code_expires_at
 
-        expiry_iso = datetime.fromtimestamp(self._code_expires_at, tz=timezone.utc).isoformat()
+        expiry_iso = datetime.fromtimestamp(expires_at, tz=timezone.utc).isoformat()
         logger.warning(
             f"=== MAKIMA GATEWAY PAIRING CODE: {code} (Valid for {self.ttl_seconds // 60}m until {expiry_iso}) ==="
         )
@@ -110,10 +123,11 @@ class GatewaySecurityManager:
 
     def get_active_pairing_code(self) -> Optional[str]:
         """Returns the currently active pairing code if unexpired, else None."""
-        if self._active_code and time.time() < self._code_expires_at:
-            return self._active_code
-        self._active_code = None
-        return None
+        with self._lock:
+            if self._active_code and time.time() < self._code_expires_at:
+                return self._active_code
+            self._active_code = None
+            return None
 
     def verify_pairing_code(self, platform: str, user_id: str, code: str) -> bool:
         """
@@ -127,32 +141,58 @@ class GatewaySecurityManager:
             logger.info("Pairing code verification attempted, but pairing is disabled.")
             return False
 
-        if not self._active_code or time.time() >= self._code_expires_at:
-            logger.warning(f"Pairing code verification failed: code expired or not generated.")
-            return False
-
-        # Normalize comparison (case-insensitive, whitespace stripped)
-        submitted = code.strip().upper()
-        active = self._active_code.strip().upper()
-
-        if submitted != active:
-            logger.warning(f"Invalid pairing code submitted by {platform}:{user_id}")
-            return False
-
-        # Code matched! Authorize user
         key = self._user_key(platform, user_id)
-        now_iso = datetime.now(timezone.utc).isoformat()
-        self._authorized_users[key] = {
-            "platform": platform.lower().strip(),
-            "user_id": str(user_id).strip(),
-            "authorized_at": now_iso,
-            "method": "pairing_code",
-        }
-        self._save_storage()
+        now = time.time()
 
-        # Invalidate code (single-use)
-        self._active_code = None
-        self._code_expires_at = 0.0
+        with self._lock:
+            locked_until = self._locked_until.get(key, 0.0)
+            if now < locked_until:
+                remaining_s = max(1, int(locked_until - now))
+                logger.warning(
+                    f"Pairing verification blocked for {key}: rate-limit lockout active ({remaining_s}s remaining)."
+                )
+                return False
+
+            if not self._active_code or now >= self._code_expires_at:
+                logger.warning("Pairing code verification failed: code expired or not generated.")
+                return False
+
+            # Normalize comparison (case-insensitive, whitespace stripped)
+            submitted = str(code or "").strip().upper()
+            active = self._active_code.strip().upper()
+
+            if not secrets.compare_digest(submitted, active):
+                attempts = [
+                    ts for ts in self._failed_attempts.get(key, [])
+                    if now - ts < self.lockout_seconds
+                ]
+                attempts.append(now)
+                if len(attempts) >= self.max_failed_attempts:
+                    self._locked_until[key] = now + self.lockout_seconds
+                    self._failed_attempts[key] = []
+                    logger.warning(
+                        f"Too many failed pairing attempts by {key}; locked out for {self.lockout_seconds}s."
+                    )
+                else:
+                    self._failed_attempts[key] = attempts
+                    logger.warning(f"Invalid pairing code submitted by {platform}:{user_id}")
+                return False
+
+            # Code matched! Clear any failure history and authorize user
+            self._failed_attempts.pop(key, None)
+            self._locked_until.pop(key, None)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self._authorized_users[key] = {
+                "platform": platform.lower().strip(),
+                "user_id": str(user_id).strip(),
+                "authorized_at": now_iso,
+                "method": "pairing_code",
+            }
+            self._save_storage()
+
+            # Invalidate code (single-use)
+            self._active_code = None
+            self._code_expires_at = 0.0
 
         logger.info(f"User {platform}:{user_id} successfully paired and authorized.")
         return True

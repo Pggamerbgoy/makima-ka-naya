@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import datetime
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from makima.gateway.inbox import PriorityLevel, get_inbox_manager
 from makima.tools.registry import tool
@@ -28,6 +28,8 @@ def summarize_inbox(
     platform: str = "all",
     unread_only: bool = True,
     hours: int = 24,
+    limit: int = 30,
+    min_importance: Literal["all", "low", "normal", "high", "critical"] = "all",
 ) -> Dict[str, Any]:
     """
     Summarizes messages across platforms for the user.
@@ -36,16 +38,20 @@ def summarize_inbox(
         platform: Platform to filter ('all', 'whatsapp', 'email', 'telegram', 'discord'). Default 'all'.
         unread_only: If True (default), summarizes only unread messages.
         hours: How many hours back to inspect (default: 24).
+        limit: Maximum number of matching message records to return (1-100; default 30).
+        min_importance: Optional minimum importance filter ('all', 'low', 'normal', 'high', 'critical').
 
     Returns:
         Structured dictionary with categorized message counts, breakdown, and formatted summary briefing.
     """
     inbox_mgr = get_inbox_manager()
+    safe_limit = max(1, min(100, int(limit)))
     messages = inbox_mgr.store.get_messages(
         platform=platform,
         unread_only=unread_only,
         limit=100,
         hours=float(hours),
+        min_importance=None if min_importance == "all" else min_importance,
     )
 
     if not messages:
@@ -123,15 +129,10 @@ def summarize_inbox(
         "normal_count": len(normal_msgs),
         "low_count": len(low_msgs),
         "summary": summary_text,
-        "messages": [m.to_dict() for m in messages[:30]],
+        "messages": [m.to_dict() for m in messages[:safe_limit]],
     }
 
 
-@tool(
-    name="get_inbox_messages",
-    description="Retrieve a raw list of messages from the Makima inbox store with optional platform, unread, or importance level filtering.",
-    tags=["messaging", "inbox", "query"],
-)
 def get_inbox_messages(
     platform: str = "all",
     unread_only: bool = True,

@@ -1,25 +1,44 @@
-"""
-Makima v2 — Hardware-Grade Desktop Input Simulator.
-Architectural Pattern: Native Win32 SendInput via Python ctypes.
-Bypasses legacy mouse_event/keybd_event deprecation and provides zero-drop
-hardware simulation across all Windows applications (DirectInput compatible).
-"""
+"""Windows desktop input tools backed by the Win32 SendInput API."""
 
 from __future__ import annotations
 
 import ctypes
 import logging
+import struct
+import sys
 import time
+from dataclasses import dataclass
 from ctypes import wintypes
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import win32con
 
 from makima.tools.registry import tool
 
 logger = logging.getLogger(__name__)
+user32 = getattr(ctypes, "windll", None).user32 if hasattr(ctypes, "windll") else None
 
-user32 = ctypes.windll.user32
+
+def ensure_process_dpi_aware() -> bool:
+    """
+    Ensures the Python process is per-monitor DPI aware on Windows.
+    Prevents coordinate drift and mismatch between screen captures and mouse input synthesis.
+    Reference: 'Windows 125%-200% scaling split logical from physical pixels; call SetProcessDpiAwareness(2)'
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        if hasattr(ctypes, "windll"):
+            if hasattr(ctypes.windll, "shcore") and hasattr(ctypes.windll.shcore, "SetProcessDpiAwareness"):
+                return ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0
+            if hasattr(ctypes.windll, "user32") and hasattr(ctypes.windll.user32, "SetProcessDPIAware"):
+                return bool(ctypes.windll.user32.SetProcessDPIAware())
+    except Exception as exc:
+        logger.debug("DPI awareness initialization notice: %s", exc)
+    return False
+
+
+ensure_process_dpi_aware()
 
 # ---------------------------------------------------------------------------
 # Win32 C Structure Definitions for SendInput
@@ -142,30 +161,105 @@ KEY_MAP: dict[str, int] = {
 
 
 def _send_inputs(inputs: list[INPUT]) -> int:
-    """Dispatches a list of INPUT structures via user32.SendInput with mouse_event/keybd_event fallback."""
-    if not inputs:
+    """Submit input events once and return the count accepted by Windows."""
+    if not inputs or not user32:
         return 0
     n = len(inputs)
     arr = (INPUT * n)(*inputs)
-    sent = user32.SendInput(n, arr, ctypes.sizeof(INPUT))
-    if sent > 0:
-        return sent
+    return max(0, min(int(user32.SendInput(n, arr, ctypes.sizeof(INPUT))), n))
 
-    # Fallback for UIPI error 5 (Access Denied) in service/background processes
-    fallback_count = 0
-    for inp in inputs:
-        try:
-            if inp.type == INPUT_MOUSE:
-                mi = inp.union.mi
-                user32.mouse_event(mi.dwFlags, mi.dx, mi.dy, mi.mouseData, mi.dwExtraInfo)
-                fallback_count += 1
-            elif inp.type == INPUT_KEYBOARD:
-                ki = inp.union.ki
-                user32.keybd_event(ki.wVk, ki.wScan, ki.dwFlags, ki.dwExtraInfo)
-                fallback_count += 1
-        except Exception as exc:
-            logger.debug("Input event fallback notice: %s", exc)
-    return fallback_count
+
+@dataclass(frozen=True)
+class _InputDispatch:
+    requested: int
+    accepted: int
+    release_requested: int = 0
+    release_accepted: int = 0
+
+    @property
+    def success(self) -> bool:
+        return self.accepted == self.requested
+
+
+def _release_events_for(inputs: list[INPUT]) -> list[INPUT]:
+    """Build key/button up events for presses present in an accepted event prefix."""
+    held: list[tuple[tuple[int, ...], INPUT]] = []
+    mouse_pairs = {
+        MOUSEEVENTF_LEFTDOWN: MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_RIGHTDOWN: MOUSEEVENTF_RIGHTUP,
+        MOUSEEVENTF_MIDDLEDOWN: MOUSEEVENTF_MIDDLEUP,
+    }
+    mouse_releases = {up: down for down, up in mouse_pairs.items()}
+
+    for event in inputs:
+        if event.type == INPUT_MOUSE:
+            flags = int(event.union.mi.dwFlags)
+            if flags in mouse_pairs:
+                release = INPUT(type=INPUT_MOUSE)
+                release.union.mi = MOUSEINPUT(
+                    dx=0, dy=0, mouseData=0, dwFlags=mouse_pairs[flags], time=0, dwExtraInfo=0
+                )
+                held.append(((INPUT_MOUSE, flags), release))
+            elif flags in mouse_releases:
+                token = (INPUT_MOUSE, mouse_releases[flags])
+                for idx in range(len(held) - 1, -1, -1):
+                    if held[idx][0] == token:
+                        held.pop(idx)
+                        break
+        elif event.type == INPUT_KEYBOARD:
+            key = event.union.ki
+            identity = (INPUT_KEYBOARD, int(key.wVk), int(key.wScan), int(key.dwFlags & ~KEYEVENTF_KEYUP))
+            if key.dwFlags & KEYEVENTF_KEYUP:
+                for idx in range(len(held) - 1, -1, -1):
+                    if held[idx][0] == identity:
+                        held.pop(idx)
+                        break
+            else:
+                release = INPUT(type=INPUT_KEYBOARD)
+                release.union.ki = KEYBDINPUT(
+                    wVk=key.wVk,
+                    wScan=key.wScan,
+                    dwFlags=key.dwFlags | KEYEVENTF_KEYUP,
+                    time=0,
+                    dwExtraInfo=0,
+                )
+                held.append((identity, release))
+
+    return [release for _, release in reversed(held)]
+
+
+def _dispatch_inputs(inputs: list[INPUT]) -> _InputDispatch:
+    """Send an event batch once and best-effort release presses from a partial prefix."""
+    accepted = _send_inputs(inputs)
+    release_events = _release_events_for(inputs[:accepted]) if accepted < len(inputs) else []
+    released = _send_inputs(release_events)
+    return _InputDispatch(
+        requested=len(inputs),
+        accepted=accepted,
+        release_requested=len(release_events),
+        release_accepted=released,
+    )
+
+
+def _dispatch_fields(result: _InputDispatch) -> dict[str, int]:
+    fields = {
+        "events_requested": result.requested,
+        "events_dispatched": result.accepted,
+    }
+    if result.release_requested:
+        fields["release_events_requested"] = result.release_requested
+        fields["release_events_dispatched"] = result.release_accepted
+    return fields
+
+
+def _dispatch_error(result: _InputDispatch) -> str:
+    detail = f"Windows accepted {result.accepted} of {result.requested} requested input events."
+    if result.release_requested:
+        detail += (
+            f" Makima attempted to release {result.release_requested} held input(s); "
+            f"Windows accepted {result.release_accepted}."
+        )
+    return detail + " The action may have been partially applied."
 
 
 def _get_active_window_info(target_hwnd: Optional[int] = None) -> str:
@@ -207,9 +301,15 @@ def _get_active_window_info(target_hwnd: Optional[int] = None) -> str:
     description="Get current physical screen coordinates (X, Y) of the mouse cursor.",
     tags=["desktop", "input", "mouse"],
     fallback_for="computer_use",
+    domain="desktop",
+    action="read",
+    target="cursor_position",
+    read_only=True,
 )
 def get_cursor_position() -> dict[str, int]:
     """Returns the current mouse cursor coordinates."""
+    if not user32:
+        return {"x": 0, "y": 0}
     pt = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(pt))
     return {"x": int(pt.x), "y": int(pt.y)}
@@ -220,6 +320,10 @@ def get_cursor_position() -> dict[str, int]:
     description="Move the mouse cursor to specific physical screen coordinates (X, Y). Supports smooth multi-step motion.",
     tags=["desktop", "input", "mouse"],
     fallback_for="computer_use",
+    domain="desktop",
+    action="control",
+    target="mouse_cursor",
+    side_effect="Moves the physical mouse cursor without clicking.",
 )
 def mouse_move(
     x: int,
@@ -244,10 +348,22 @@ def mouse_move(
             for i in range(1, steps + 1):
                 ix = int(curr_x + (x - curr_x) * (i / steps))
                 iy = int(curr_y + (y - curr_y) * (i / steps))
-                user32.SetCursorPos(ix, iy)
+                if not user32 or not user32.SetCursorPos(ix, iy):
+                    return {
+                        "success": False,
+                        "target": {"x": x, "y": y},
+                        "actual": get_cursor_position(),
+                        "error": f"Windows rejected cursor movement at step {i} of {steps}.",
+                    }
                 time.sleep(0.005)
         else:
-            user32.SetCursorPos(int(x), int(y))
+            if not user32 or not user32.SetCursorPos(int(x), int(y)):
+                return {
+                    "success": False,
+                    "target": {"x": x, "y": y},
+                    "actual": get_cursor_position(),
+                    "error": "Windows rejected cursor movement.",
+                }
 
         final_pos = get_cursor_position()
         return {
@@ -262,15 +378,19 @@ def mouse_move(
 
 @tool(
     name="mouse_click",
-    description="Perform a mouse click (single, double, triple, right, middle) at optional coordinates or current cursor location.",
+    description="Perform a mouse click (single, double, triple, right, middle) at optional coordinates or current cursor location. Success means Windows accepted the requested input events; it does not confirm the target application acted on them.",
     tags=["desktop", "input", "mouse"],
     fallback_for="computer_use",
+    domain="desktop",
+    action="control",
+    target="mouse_button",
+    side_effect="Clicks the physical mouse at the requested target.",
 )
 def mouse_click(
     x: int | None = None,
     y: int | None = None,
-    button: str = "left",
-    click_type: str = "single",
+    button: Literal["left", "right", "middle"] = "left",
+    click_type: Literal["single", "double", "triple"] = "single",
 ) -> dict[str, Any]:
     """
     Clicks the mouse.
@@ -283,7 +403,13 @@ def mouse_click(
     """
     try:
         if x is not None and y is not None:
-            user32.SetCursorPos(int(x), int(y))
+            if not user32 or not user32.SetCursorPos(int(x), int(y)):
+                return {
+                    "success": False,
+                    "events_requested": 0,
+                    "events_dispatched": 0,
+                    "error": "Windows rejected cursor positioning before the click.",
+                }
             time.sleep(0.01)
 
         btn_norm = button.strip().lower()
@@ -308,16 +434,19 @@ def mouse_click(
             inp_up.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0)
             inputs.extend([inp_down, inp_up])
 
-        sent = _send_inputs(inputs)
+        dispatch = _dispatch_inputs(inputs)
         pos = get_cursor_position()
-        return {
-            "success": True,
+        result = {
+            "success": dispatch.success,
             "button": btn_norm,
             "click_type": click_type,
             "coordinates": pos,
-            "events_dispatched": sent,
             "active_window": _get_active_window_info(),
+            **_dispatch_fields(dispatch),
         }
+        if not dispatch.success:
+            result["error"] = _dispatch_error(dispatch)
+        return result
     except Exception as exc:
         logger.exception("Failed mouse click: %s", exc)
         return {"success": False, "error": str(exc)}
@@ -325,65 +454,137 @@ def mouse_click(
 
 @tool(
     name="mouse_drag",
-    description="Drag and drop mouse from start coordinates to end coordinates.",
+    description="Drag and drop the mouse from start coordinates to end coordinates. Success means Windows accepted the requested input events; it does not confirm the target application acted on them.",
     tags=["desktop", "input", "mouse"],
     fallback_for="computer_use",
+    domain="desktop",
+    action="control",
+    target="mouse_drag",
+    side_effect="Drags the physical mouse between two screen coordinates.",
 )
 def mouse_drag(
     start_x: int,
     start_y: int,
     end_x: int,
     end_y: int,
-    button: str = "left",
+    button: Literal["left", "right"] = "left",
     steps: int = 10,
 ) -> dict[str, Any]:
     """Performs a smooth mouse drag-and-drop operation."""
+    if steps < 1:
+        return {"success": False, "error": "Drag steps must be at least 1."}
+
+    button_norm = button.strip().lower()
+    if button_norm not in ("left", "right"):
+        return {"success": False, "error": f"Unsupported drag button: {button}."}
+
+    down_flag = MOUSEEVENTF_RIGHTDOWN if button_norm == "right" else MOUSEEVENTF_LEFTDOWN
+    up_flag = MOUSEEVENTF_RIGHTUP if button_norm == "right" else MOUSEEVENTF_LEFTUP
+    inp_down = INPUT(type=INPUT_MOUSE)
+    inp_down.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=down_flag, time=0, dwExtraInfo=0)
+    inp_up = INPUT(type=INPUT_MOUSE)
+    inp_up.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0)
+
+    events_requested = 0
+    events_dispatched = 0
+    movement_steps_dispatched = 0
+    pressed = False
+    recovery_accepted = 0
+    recovery_requested = 0
+
+    def fail(error: str, *, release_attempted: bool = False) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "success": False,
+            "start": {"x": start_x, "y": start_y},
+            "end": {"x": end_x, "y": end_y},
+            "button": button_norm,
+            "events_requested": events_requested,
+            "events_dispatched": events_dispatched,
+            "movement_steps_requested": steps,
+            "movement_steps_dispatched": movement_steps_dispatched,
+            "error": error,
+        }
+        if release_attempted or recovery_requested:
+            result["release_events_requested"] = recovery_requested
+            result["release_events_dispatched"] = recovery_accepted
+        return result
+
     try:
-        user32.SetCursorPos(int(start_x), int(start_y))
+        if not user32 or not user32.SetCursorPos(int(start_x), int(start_y)):
+            return fail("Windows rejected cursor positioning at the start of the drag.")
         time.sleep(0.02)
 
-        down_flag = MOUSEEVENTF_RIGHTDOWN if button == "right" else MOUSEEVENTF_LEFTDOWN
-        up_flag = MOUSEEVENTF_RIGHTUP if button == "right" else MOUSEEVENTF_LEFTUP
-
-        # Press button down
-        inp_down = INPUT(type=INPUT_MOUSE)
-        inp_down.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=down_flag, time=0, dwExtraInfo=0)
-        _send_inputs([inp_down])
+        events_requested += 1
+        down_accepted = _send_inputs([inp_down])
+        events_dispatched += down_accepted
+        if down_accepted != 1:
+            return fail("Windows did not accept the drag button press.")
+        pressed = True
         time.sleep(0.02)
 
-        # Move intermediate points
         for i in range(1, steps + 1):
             ix = int(start_x + (end_x - start_x) * (i / steps))
             iy = int(start_y + (end_y - start_y) * (i / steps))
-            user32.SetCursorPos(ix, iy)
+            if not user32.SetCursorPos(ix, iy):
+                recovery_requested += 1
+                recovery_accepted = _send_inputs([inp_up])
+                pressed = recovery_accepted != 1
+                if pressed:
+                    recovery_requested += 1
+                    retry_accepted = _send_inputs([inp_up])
+                    recovery_accepted += retry_accepted
+                    pressed = retry_accepted != 1
+                return fail(f"Windows rejected cursor movement at drag step {i} of {steps}.", release_attempted=True)
+            movement_steps_dispatched += 1
             time.sleep(0.01)
 
-        # Release button
-        inp_up = INPUT(type=INPUT_MOUSE)
-        inp_up.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0)
-        _send_inputs([inp_up])
+        events_requested += 1
+        release_accepted = _send_inputs([inp_up])
+        events_dispatched += release_accepted
+        pressed = release_accepted != 1
+        if pressed:
+            recovery_requested += 1
+            retry_accepted = _send_inputs([inp_up])
+            recovery_accepted = retry_accepted
+            pressed = retry_accepted != 1
 
-        return {
-            "success": True,
+        result = {
+            "success": release_accepted == 1,
             "start": {"x": start_x, "y": start_y},
             "end": {"x": end_x, "y": end_y},
-            "button": button,
+            "button": button_norm,
             "active_window": _get_active_window_info(),
+            "events_requested": events_requested,
+            "events_dispatched": events_dispatched,
+            "movement_steps_requested": steps,
+            "movement_steps_dispatched": movement_steps_dispatched,
         }
+        if pressed or release_accepted != 1:
+            result["release_events_requested"] = recovery_requested
+            result["release_events_dispatched"] = recovery_accepted
+            result["error"] = "Windows did not accept the drag release event on the first attempt."
+        return result
     except Exception as exc:
         logger.exception("Failed mouse drag: %s", exc)
-        return {"success": False, "error": str(exc)}
+        if pressed:
+            recovery_requested += 1
+            recovery_accepted = _send_inputs([inp_up])
+        return fail(str(exc), release_attempted=pressed)
 
 
 @tool(
     name="mouse_scroll",
-    description="Scroll the mouse wheel vertically or horizontally.",
+    description="Scroll the mouse wheel vertically or horizontally. Success means Windows accepted the requested input event; it does not confirm the target application acted on it.",
     tags=["desktop", "input", "mouse"],
     fallback_for="computer_use",
+    domain="desktop",
+    action="control",
+    target="mouse_wheel",
+    side_effect="Scrolls the physical mouse wheel.",
 )
 def mouse_scroll(
     clicks: int,
-    direction: str = "vertical",
+    direction: Literal["vertical", "horizontal"] = "vertical",
 ) -> dict[str, Any]:
     """
     Scrolls the mouse wheel.
@@ -398,15 +599,18 @@ def mouse_scroll(
 
         inp = INPUT(type=INPUT_MOUSE)
         inp.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=delta, dwFlags=flag, time=0, dwExtraInfo=0)
-        sent = _send_inputs([inp])
-        return {
-            "success": True,
+        dispatch = _dispatch_inputs([inp])
+        result = {
+            "success": dispatch.success,
             "clicks": clicks,
             "direction": direction,
             "wheel_delta": delta,
-            "events_dispatched": sent,
             "active_window": _get_active_window_info(),
+            **_dispatch_fields(dispatch),
         }
+        if not dispatch.success:
+            result["error"] = _dispatch_error(dispatch)
+        return result
     except Exception as exc:
         logger.exception("Failed mouse scroll: %s", exc)
         return {"success": False, "error": str(exc)}
@@ -414,9 +618,13 @@ def mouse_scroll(
 
 @tool(
     name="keyboard_type",
-    description="Type text natively into the active foreground window or target application using Win32 Unicode keystrokes. Supports all international characters, symbols, and emojis.",
+    description="Type text into the active foreground window or target application using Win32 Unicode keystrokes. Supports international characters, symbols, and emojis. Success means Windows accepted all requested input events; it does not confirm the target application processed them.",
     tags=["desktop", "input", "keyboard"],
     fallback_for="computer_use",
+    domain="desktop",
+    action="update",
+    target="focused_window_text",
+    side_effect="Types text into the targeted foreground window.",
 )
 def keyboard_type(
     text: str,
@@ -446,43 +654,68 @@ def keyboard_type(
                 pass
 
         chars_typed = 0
+        events_requested = 0
+        events_dispatched = 0
+        release_events_requested = 0
+        release_events_dispatched = 0
         for char in text:
-            code = ord(char)
-            inp_down = INPUT(type=INPUT_KEYBOARD)
-            inp_down.union.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
+            # Encode to UTF-16-LE so BMP characters produce 1 WORD and astral
+            # characters (e.g. emojis > U+FFFF) produce surrogate pair WORDs cleanly.
+            utf16_bytes = char.encode("utf-16-le")
+            code_units = struct.unpack(f"<{len(utf16_bytes) // 2}H", utf16_bytes)
+            inputs: list[INPUT] = []
+            for unit in code_units:
+                inp_down = INPUT(type=INPUT_KEYBOARD)
+                inp_down.union.ki = KEYBDINPUT(
+                    wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0
+                )
 
-            inp_up = INPUT(type=INPUT_KEYBOARD)
-            inp_up.union.ki = KEYBDINPUT(
-                wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0
-            )
+                inp_up = INPUT(type=INPUT_KEYBOARD)
+                inp_up.union.ki = KEYBDINPUT(
+                    wVk=0,
+                    wScan=unit,
+                    dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time=0,
+                    dwExtraInfo=0,
+                )
+                inputs.extend([inp_down, inp_up])
 
-            _send_inputs([inp_down, inp_up])
+            dispatch = _dispatch_inputs(inputs)
+            events_requested += dispatch.requested
+            events_dispatched += dispatch.accepted
+            release_events_requested += dispatch.release_requested
+            release_events_dispatched += dispatch.release_accepted
+            if not dispatch.success:
+                result = {
+                    "success": False,
+                    "chars_typed": chars_typed,
+                    "text_length": len(text),
+                    "active_window": _get_active_window_info(target_hwnd),
+                    "events_requested": events_requested,
+                    "events_dispatched": events_dispatched,
+                    "error": _dispatch_error(dispatch),
+                }
+                if release_events_requested:
+                    result["release_events_requested"] = release_events_requested
+                    result["release_events_dispatched"] = release_events_dispatched
+                return result
             chars_typed += 1
 
             if delay_ms > 0:
                 time.sleep(delay_ms / 1000.0)
 
-        # If window is targeted and running in background session, ensure text reached control
-        if target_hwnd:
-            try:
-                import pywinauto
-                app = pywinauto.Application(backend="uia").connect(handle=target_hwnd)
-                top = app.window(handle=target_hwnd)
-                edit = top.descendants(control_type="Edit") or top.descendants(control_type="Document")
-                if edit:
-                    curr_val = getattr(edit[0], "get_value", lambda: "")() or ""
-                    if text not in curr_val:
-                        if hasattr(edit[0], "set_edit_text"):
-                            edit[0].set_edit_text(text)
-            except Exception:
-                pass
-
-        return {
+        result = {
             "success": True,
             "chars_typed": chars_typed,
             "text_length": len(text),
             "active_window": _get_active_window_info(target_hwnd),
+            "events_requested": events_requested,
+            "events_dispatched": events_dispatched,
         }
+        if release_events_requested:
+            result["release_events_requested"] = release_events_requested
+            result["release_events_dispatched"] = release_events_dispatched
+        return result
     except Exception as exc:
         logger.exception("Failed typing text: %s", exc)
         return {"success": False, "error": str(exc)}
@@ -490,9 +723,13 @@ def keyboard_type(
 
 @tool(
     name="keyboard_hotkey",
-    description="Press a combination or chord of keys simultaneously (e.g. ['ctrl', 's'], ['alt', 'tab'], ['ctrl', 'shift', 'esc'], ['win', 'r']).",
+    description="Press a combination or chord of keys simultaneously (e.g. ['ctrl', 's'], ['alt', 'tab'], ['ctrl', 'shift', 'esc'], ['win', 'r']). Success means Windows accepted all requested input events; it does not confirm the target application processed them.",
     tags=["desktop", "input", "keyboard"],
     fallback_for="computer_use",
+    domain="desktop",
+    action="control",
+    target="focused_window_keyboard",
+    side_effect="Sends a keyboard shortcut to the targeted foreground window.",
 )
 def keyboard_hotkey(
     keys: list[str],
@@ -508,6 +745,9 @@ def keyboard_hotkey(
         hwnd: Optional explicit window handle to focus before hotkey.
     """
     try:
+        if not keys:
+            return {"success": False, "error": "At least one key is required for a hotkey."}
+
         target_hwnd = hwnd
         if not target_hwnd and title_query:
             try:
@@ -526,6 +766,8 @@ def keyboard_hotkey(
                 vk_codes.append(KEY_MAP[norm])
             elif len(norm) == 1:
                 # Character key: get virtual key code via VkKeyScanW or ord(upper)
+                if not user32:
+                    return {"success": False, "error": "Windows keyboard input is unavailable."}
                 char_vk = user32.VkKeyScanW(ord(norm)) & 0xFF
                 if char_vk > 0:
                     vk_codes.append(char_vk)
@@ -534,34 +776,70 @@ def keyboard_hotkey(
             else:
                 return {"success": False, "error": f"Unknown key in chord: '{k}'"}
 
-        # Press down in order
-        downs = []
+        downs: list[INPUT] = []
         for vk in vk_codes:
             inp = INPUT(type=INPUT_KEYBOARD)
             inp.union.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
             downs.append(inp)
-        _send_inputs(downs)
-
-        time.sleep(0.05)
-
-        # Release in reverse order
-        ups = []
+        ups: list[INPUT] = []
         for vk in reversed(vk_codes):
             inp = INPUT(type=INPUT_KEYBOARD)
             inp.union.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
             ups.append(inp)
-        _send_inputs(ups)
+
+        down_dispatch = _dispatch_inputs(downs)
+        if not down_dispatch.success:
+            result = {
+                "success": False,
+                "keys_pressed": keys,
+                "vk_codes": vk_codes,
+                "active_window": _get_active_window_info(target_hwnd),
+                **_dispatch_fields(down_dispatch),
+                "error": _dispatch_error(down_dispatch),
+            }
+            return result
+
+        time.sleep(0.05)
+
+        release_accepted = _send_inputs(ups)
+        recovery_requested = 0
+        recovery_accepted = 0
+        if release_accepted < len(ups):
+            remaining_releases = ups[release_accepted:]
+            recovery_requested = len(remaining_releases)
+            recovery_accepted = _send_inputs(remaining_releases)
 
         # Allow 50ms for Windows title/focus settling if Enter or Tab was pressed
         if any(k.lower() in ("enter", "return", "tab") for k in keys):
             time.sleep(0.05)
 
-        return {
-            "success": True,
+        result = {
+            "success": release_accepted == len(ups),
             "keys_pressed": keys,
             "vk_codes": vk_codes,
             "active_window": _get_active_window_info(target_hwnd),
+            "events_requested": len(downs) + len(ups),
+            "events_dispatched": len(downs) + release_accepted,
         }
+        if recovery_requested:
+            result["release_events_requested"] = recovery_requested
+            result["release_events_dispatched"] = recovery_accepted
+            result["error"] = (
+                f"Windows accepted {release_accepted} of {len(ups)} key-release events on the first attempt. "
+                f"Makima retried {recovery_requested}; Windows accepted {recovery_accepted}."
+            )
+        return result
     except Exception as exc:
         logger.exception("Failed keyboard hotkey: %s", exc)
-        return {"success": False, "error": str(exc)}
+        result: dict[str, Any] = {"success": False, "error": str(exc)}
+        if "down_dispatch" in locals() and down_dispatch.success and "ups" in locals():
+            rescue_accepted = _send_inputs(ups)
+            result.update({
+                "release_events_requested": len(ups),
+                "release_events_dispatched": rescue_accepted,
+            })
+            result["error"] += (
+                f" Makima attempted emergency release of {len(ups)} key(s); "
+                f"Windows accepted {rescue_accepted}."
+            )
+        return result

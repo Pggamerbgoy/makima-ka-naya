@@ -194,6 +194,11 @@ class StateMemory:
         with self._lock:
             content = self.memory_path.read_text(encoding="utf-8")
 
+            existing_lines = {line.strip().lower() for line in content.splitlines()}
+            if cleaned_fact.lower() in existing_lines:
+                logger.info("Skipped duplicate fact in %s", self.memory_path)
+                return
+
             if category:
                 category_header = f"### {category.strip()}"
                 if category_header in content:
@@ -253,9 +258,8 @@ class StateMemory:
 
             if found:
                 new_body = "\n".join(lines) + "\n"
-                self.memory_path.write_text(new_body, encoding="utf-8")
+                self._memory_mtime_ns = self._atomic_write(self.memory_path, new_body)
                 self._memory_cache = new_body.strip()
-                self._memory_mtime_ns = self.memory_path.stat().st_mtime_ns
                 logger.info(f"Updated fact in {self.memory_path} matching '{search_text}'")
             return found
 
@@ -279,9 +283,8 @@ class StateMemory:
 
             if found:
                 new_body = "\n".join(new_lines) + "\n"
-                self.memory_path.write_text(new_body, encoding="utf-8")
+                self._memory_mtime_ns = self._atomic_write(self.memory_path, new_body)
                 self._memory_cache = new_body.strip()
-                self._memory_mtime_ns = self.memory_path.stat().st_mtime_ns
                 logger.info(f"Deleted fact in {self.memory_path} matching '{search_text}'")
             return found
 
@@ -344,11 +347,47 @@ class StateMemory:
 
             if found:
                 new_body = "\n".join(new_lines) + "\n"
-                self.user_path.write_text(new_body, encoding="utf-8")
+                self._user_mtime_ns = self._atomic_write(self.user_path, new_body)
                 self._user_cache = new_body.strip()
-                self._user_mtime_ns = self.user_path.stat().st_mtime_ns
                 logger.info(f"Deleted preference in {self.user_path} matching '{search_text}'")
             return found
+
+    def update_user_preference(self, search_text: str, new_preference: str) -> bool:
+        """
+        Finds the first preference containing search_text (case-insensitive) and replaces it with new_preference.
+
+        Args:
+            search_text: Substring to locate the existing preference.
+            new_preference: Replacement preference statement.
+
+        Returns:
+            True if a matching line was found and replaced, False otherwise.
+        """
+        self.ensure_files()
+        cleaned_new = new_preference.strip()
+        if not (cleaned_new.startswith("- ") or cleaned_new.startswith("* ")):
+            cleaned_new = f"- {cleaned_new}"
+
+        with self._lock:
+            lines = self.user_path.read_text(encoding="utf-8").splitlines()
+            found = False
+            for i, line in enumerate(lines):
+                if line.strip().startswith(("-", "*")) and search_text.lower() in line.lower():
+                    indent = len(line) - len(line.lstrip())
+                    lines[i] = " " * indent + cleaned_new
+                    found = True
+                    break
+
+            if found:
+                new_body = "\n".join(lines) + "\n"
+                self._user_mtime_ns = self._atomic_write(self.user_path, new_body)
+                self._user_cache = new_body.strip()
+                logger.info(f"Updated preference in {self.user_path} matching '{search_text}'")
+            return found
+
+    async def update_user_preference_async(self, search_text: str, new_preference: str) -> bool:
+        """Asynchronously updates a user preference without stalling the event loop."""
+        return await asyncio.to_thread(self.update_user_preference, search_text, new_preference)
 
     def get_facts_list(self) -> List[str]:
         """

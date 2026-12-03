@@ -78,7 +78,43 @@ def _find_edge_executable() -> Optional[Path]:
     return _find_browser_app_executable()
 
 
-def run_desktop(host: str = "127.0.0.1", port: int = 8000, debug: bool = False) -> int:
+def _resolve_desktop_endpoint(
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+) -> tuple[str, str, int]:
+    """Resolves (bind_host, connect_host, port) from explicit args, env, or settings."""
+    cfg_host = "127.0.0.1"
+    cfg_port = 8080
+    try:
+        from makima.config import get_settings
+        gw = get_settings().gateway
+        cfg_host = str(getattr(gw, "host", cfg_host) or cfg_host).strip()
+        cfg_port = int(getattr(gw, "port", cfg_port) or cfg_port)
+    except Exception:
+        pass
+
+    env_host = os.getenv("MAKIMA_HOST")
+    env_port = os.getenv("MAKIMA_PORT")
+
+    bind_host = (host if host is not None else (env_host or cfg_host)).strip() or "127.0.0.1"
+    if port is not None:
+        resolved_port = int(port)
+    elif env_port and env_port.isdigit():
+        resolved_port = int(env_port)
+    else:
+        resolved_port = cfg_port
+
+    connect_host = "127.0.0.1" if bind_host in ("0.0.0.0", "::", "[::]", "") else bind_host
+    if ":" in connect_host and not connect_host.startswith("["):
+        connect_host = f"[{connect_host}]"
+    return bind_host, connect_host, resolved_port
+
+
+def run_desktop(
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+    debug: bool = False,
+) -> int:
     """
     Launches Makima v2 as a native Windows desktop app.
     1. Spawns the Makima FastAPI backend as an isolated background subprocess.
@@ -86,16 +122,17 @@ def run_desktop(host: str = "127.0.0.1", port: int = 8000, debug: bool = False) 
     3. Blocks cleanly until the window is dismissed.
     """
     _safe_reconfigure_streams()
+    bind_host, connect_host, resolved_port = _resolve_desktop_endpoint(host=host, port=port)
     print("=" * 70)
     print("[MAKIMA v2] — NATIVE DESKTOP APPLICATION")
-    print(f"• Backend URL: http://{host}:{port}")
+    print(f"• Backend URL: http://{connect_host}:{resolved_port}")
     print("• Desktop UI: Standalone Native Window")
     print("• Press [Ctrl + C] in this console to shut down.")
     print("=" * 70)
 
     # 1. Start backend server if not already running
     backend_proc: Optional[subprocess.Popen] = None
-    if not _is_port_in_use(host, port):
+    if not _is_port_in_use(connect_host, resolved_port):
         # Ensure all environment variables from project and user .env are loaded
         try:
             import dotenv
@@ -116,9 +153,9 @@ def run_desktop(host: str = "127.0.0.1", port: int = 8000, debug: bool = False) 
             "makima.api.app:create_app",
             "--factory",
             "--host",
-            host,
+            bind_host,
             "--port",
-            str(port),
+            str(resolved_port),
             "--log-level",
             "info" if debug else "warning",
         ]
@@ -133,17 +170,17 @@ def run_desktop(host: str = "127.0.0.1", port: int = 8000, debug: bool = False) 
         except Exception:
             pass
 
-        if not _wait_for_server(host, port, timeout=25.0):
-            print(f"[!] Error: Makima backend failed to start on http://{host}:{port} within 25 seconds.")
+        if not _wait_for_server(connect_host, resolved_port, timeout=25.0):
+            print(f"[!] Error: Makima backend failed to start on http://{connect_host}:{resolved_port} within 25 seconds.")
             if backend_proc and backend_proc.poll() is not None:
                 print(f"Backend process exited early with code {backend_proc.returncode}.")
             if backend_proc:
                 backend_proc.terminate()
             return 1
     else:
-        print(f"[i] Connected to existing active Makima instance on port {port}.\n")
+        print(f"[i] Connected to existing active Makima instance on port {resolved_port}.\n")
 
-    ui_url = f"http://{host}:{port}"
+    ui_url = f"http://{connect_host}:{resolved_port}"
 
     try:
         # 2. Check for PyWebView

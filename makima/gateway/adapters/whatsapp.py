@@ -9,11 +9,13 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import deque
+import hashlib
+import hmac
 import logging
 import os
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 
 import httpx
 
@@ -83,6 +85,28 @@ class WhatsAppAdapter(BaseAdapter):
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
+    def verify_webhook_signature(self, raw_body: bytes, signature: str) -> bool:
+        """Verifies HMAC-SHA256 webhook signature when webhook_secret is configured."""
+        if not self.webhook_secret:
+            return True
+        if not signature:
+            return False
+        expected = hmac.new(
+            self.webhook_secret.encode("utf-8"),
+            raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+        provided = signature.strip().removeprefix("sha256=")
+        return hmac.compare_digest(provided, expected)
+
+    def _is_sender_authorized(self, sender_phone: str) -> bool:
+        """Checks WhatsApp authorization across normalized digits and optional + prefix."""
+        if self.security_manager.is_user_authorized("whatsapp", sender_phone):
+            return True
+        if sender_phone.isdigit():
+            return self.security_manager.is_user_authorized("whatsapp", f"+{sender_phone}")
+        return False
+
     async def _get_http_client(self) -> httpx.AsyncClient:
         """Returns injected client or the persistent shared HTTP/2 connection pool singleton."""
         if self._custom_client is not None:
@@ -94,12 +118,22 @@ class WhatsAppAdapter(BaseAdapter):
     # Inbound Webhook / Baileys Event Processing
     # -----------------------------------------------------------------------
 
-    async def handle_incoming_message(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    async def handle_incoming_message(
+        self,
+        payload: Dict[str, Any],
+        signature: Optional[str] = None,
+        raw_body: Optional[bytes] = None,
+    ) -> Dict[str, Any]:
         """
         Processes an incoming WhatsApp message payload from a webhook or Baileys event.
         Enforces security authorization, pairing code validation, and HermesAgentEngine execution.
         """
-        # Extract sender number
+        if self.webhook_secret and (signature is not None or raw_body is not None):
+            if not self.verify_webhook_signature(raw_body or b"", signature or ""):
+                logger.warning("Rejected WhatsApp webhook payload with invalid signature.")
+                return {"status": "rejected", "reason": "invalid_signature"}
+
+        # Extract chat / sender JID (support group @g.us payloads with participant sender)
         raw_from = (
             payload.get("from")
             or payload.get("sender")
@@ -107,7 +141,14 @@ class WhatsAppAdapter(BaseAdapter):
             or payload.get("from_number")
             or ""
         )
-        sender_phone = normalize_whatsapp_jid(raw_from)
+        is_group = bool(payload.get("isGroup")) or str(raw_from).strip().endswith("@g.us")
+        raw_participant = (
+            payload.get("participant")
+            or payload.get("author")
+            or raw_from
+        ) if is_group else raw_from
+        sender_phone = normalize_whatsapp_jid(raw_participant)
+        reply_target = str(raw_from).strip() if (is_group and str(raw_from).strip().endswith("@g.us")) else sender_phone
         if not sender_phone:
             logger.warning(f"Ignored WhatsApp payload with unresolvable sender: {payload}")
             return {"status": "ignored", "reason": "no_sender"}
@@ -140,7 +181,7 @@ class WhatsAppAdapter(BaseAdapter):
         pairing_match = PAIRING_CODE_REGEX.search(text)
         is_pairing_cmd = text.startswith(("!pair", "/pair")) or bool(pairing_match)
 
-        if is_pairing_cmd and not self.security_manager.is_user_authorized("whatsapp", sender_phone):
+        if is_pairing_cmd and not self._is_sender_authorized(sender_phone):
             code = ""
             if pairing_match:
                 code = pairing_match.group(1).upper()
@@ -169,7 +210,7 @@ class WhatsAppAdapter(BaseAdapter):
                     return {"status": "pairing_failed", "sender": sender_phone}
 
         # 2. Security Check (Allowlist / Paired Users)
-        if not self.security_manager.is_user_authorized("whatsapp", sender_phone):
+        if not self._is_sender_authorized(sender_phone):
             unauth_msg = (
                 "🔒 *Authorization Required*\n\n"
                 "This Makima assistant instance is private.\n"
@@ -178,7 +219,7 @@ class WhatsAppAdapter(BaseAdapter):
                 "2. Reply with: `!pair <CODE>` (e.g. `!pair MK-8921`)\n\n"
                 f"Your number: +{sender_phone}"
             )
-            await self.send_message(sender_phone, unauth_msg)
+            await self.send_message(reply_target, unauth_msg)
             return {"status": "unauthorized", "sender": sender_phone}
 
         # 3. Authorized Message: Dispatch to HermesAgentEngine
@@ -189,7 +230,7 @@ class WhatsAppAdapter(BaseAdapter):
         )
 
         # 4. Deliver response via WhatsApp bridge
-        await self.send_message(sender_phone, response_text)
+        await self.send_message(reply_target, response_text)
 
         return {
             "status": "success",
@@ -210,7 +251,10 @@ class WhatsAppAdapter(BaseAdapter):
         Sends a WhatsApp text message to the specified recipient.
         Dispatches via HTTP bridge daemon if configured, or logs in local mode.
         """
-        phone = normalize_whatsapp_jid(recipient_id)
+        raw_recipient = str(recipient_id).strip()
+        is_group_jid = raw_recipient.endswith("@g.us")
+        phone = raw_recipient if is_group_jid else normalize_whatsapp_jid(recipient_id)
+        target_jid = raw_recipient if is_group_jid else f"{phone}@s.whatsapp.net"
         chunks = split_message(text, max_length=self.MAX_MESSAGE_LENGTH)
         results = []
 
@@ -224,7 +268,7 @@ class WhatsAppAdapter(BaseAdapter):
 
             if self.bridge_url:
                 endpoint = f"{self.bridge_url}/send-message"
-                payload = {"to": f"{phone}@s.whatsapp.net", "message": chunk}
+                payload = {"to": target_jid, "message": chunk}
                 try:
                     client = await self._get_http_client()
                     headers = self._build_auth_headers()
@@ -232,7 +276,14 @@ class WhatsAppAdapter(BaseAdapter):
                     if headers:
                         post_kwargs["headers"] = headers
                     resp = await client.post(endpoint, **post_kwargs)
-                    results.append({"status_code": resp.status_code, "data": resp.json() if resp.status_code == 200 else resp.text})
+                    if resp.status_code == 200:
+                        try:
+                            resp_data: Any = resp.json()
+                        except ValueError:
+                            resp_data = resp.text
+                    else:
+                        resp_data = resp.text
+                    results.append({"status_code": resp.status_code, "data": resp_data})
                 except Exception as e:
                     logger.error(f"Failed to post message to WhatsApp bridge ({endpoint}): {e}")
                     results.append({"error": str(e)})

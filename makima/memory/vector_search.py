@@ -19,6 +19,8 @@ import json
 import logging
 import sqlite3
 import struct
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -92,8 +94,9 @@ class VectorSearchEngine:
     VECTOR_DIM = 384  # dimension for MiniLM-L12
 
     # In-memory LRU embedding cache to eliminate redundant inference
-    _EMBED_CACHE: Dict[str, List[float]] = {}
+    _EMBED_CACHE: "OrderedDict[tuple[str, str], List[float]]" = OrderedDict()
     _CACHE_MAX_SIZE: int = 1000
+    _CACHE_LOCK = threading.Lock()
 
     def __init__(
         self,
@@ -138,7 +141,11 @@ class VectorSearchEngine:
 
         self._conn: Optional[sqlite3.Connection] = None
         self._embedder: Optional[Any] = None
-        self._lock = asyncio.Lock()
+        self._lock: Optional[asyncio.Lock] = None
+        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._connection_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._vector_table = "vec_documents"
+        self._vector_metric = "l2"
 
         # Fallback: in-memory index when sqlite-vec is unavailable
         self._fallback_docs: List[Dict[str, Any]] = []  # [{id, text, vector}]
@@ -146,6 +153,15 @@ class VectorSearchEngine:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            if self._lock_loop is not None and not self._lock_loop.is_closed():
+                raise RuntimeError("VectorSearchEngine cannot be shared by active event loops")
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
 
     def _sync_connect(self) -> None:
         """Internal synchronous setup of SQLite and vec0 virtual table."""
@@ -173,15 +189,37 @@ class VectorSearchEngine:
             conn.enable_load_extension(True)
             sqlite_vec.load(conn)  # type: ignore[attr-defined]
             conn.enable_load_extension(False)
-
-            conn.execute(
-                f"""
-                CREATE VIRTUAL TABLE IF NOT EXISTS vec_documents USING vec0(
-                    doc_id TEXT PRIMARY KEY,
-                    embedding FLOAT[{self.vector_dim}]
-                );
-                """
-            )
+            existing = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_documents'").fetchone()
+            if existing is None:
+                conn.execute(f"CREATE VIRTUAL TABLE vec_documents USING vec0(doc_id TEXT PRIMARY KEY, embedding FLOAT[{self.vector_dim}] distance_metric=cosine);")
+                self._vector_metric = "cosine"
+            elif "distance_metric=cosine" in str(existing[0]).replace(" ", "").lower():
+                self._vector_metric = "cosine"
+            else:
+                # Keep the existing index intact until a cosine replacement has been populated.
+                conn.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS vec_documents_cosine USING vec0(doc_id TEXT PRIMARY KEY, embedding FLOAT[{self.vector_dim}] distance_metric=cosine);")
+                cosine_count = int(conn.execute("SELECT COUNT(*) FROM vec_documents_cosine").fetchone()[0])
+                indexed_count = int(conn.execute("SELECT COUNT(*) FROM doc_metadata").fetchone()[0])
+                if cosine_count < indexed_count:
+                    try:
+                        rows = conn.execute("SELECT doc_id,text FROM doc_metadata ORDER BY doc_id").fetchall()
+                        for offset in range(0, len(rows), 64):
+                            batch = rows[offset:offset + 64]
+                            vectors = self._embed([str(row["text"]) for row in batch])
+                            for row, vec in zip(batch, vectors):
+                                conn.execute("DELETE FROM vec_documents_cosine WHERE doc_id=?", (row["doc_id"],))
+                                conn.execute("INSERT INTO vec_documents_cosine(doc_id,embedding) VALUES(?,?)", (row["doc_id"], _encode_vector(vec)))
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
+                        logger.warning("Cosine vector migration failed; retaining the existing L2 index", exc_info=True)
+                        self._vector_metric = "l2"
+                    else:
+                        self._vector_table = "vec_documents_cosine"
+                        self._vector_metric = "cosine"
+                else:
+                    self._vector_table = "vec_documents_cosine"
+                    self._vector_metric = "cosine"
             logger.info(
                 f"VectorSearchEngine connected (sqlite-vec {sqlite_vec.__version__}) "  # type: ignore[union-attr]
                 f"→ {self.db_path}"
@@ -206,10 +244,11 @@ class VectorSearchEngine:
 
     async def connect(self) -> None:
         """Opens the SQLite connection and sets up the vec0 virtual table off the main event loop."""
-        async with self._lock:
+        async with self._get_lock():
             if self._conn is not None:
                 return
             await asyncio.to_thread(self._sync_connect)
+            self._connection_loop = asyncio.get_running_loop()
 
     def _get_embedder(self) -> Any:
         """Lazy-loads the fastembed TextEmbedding model (downloads on first use)."""
@@ -229,26 +268,28 @@ class VectorSearchEngine:
         missing_indices: List[int] = []
         missing_texts: List[str] = []
 
-        for idx, t in enumerate(texts):
-            cached = self._EMBED_CACHE.get(t)
-            if cached is not None:
-                results[idx] = cached
-            else:
-                missing_indices.append(idx)
-                missing_texts.append(t)
+        with self._CACHE_LOCK:
+            for idx, t in enumerate(texts):
+                key = (self.model_name, t)
+                cached = self._EMBED_CACHE.get(key)
+                if cached is not None:
+                    self._EMBED_CACHE.move_to_end(key)
+                    results[idx] = cached
+                else:
+                    missing_indices.append(idx)
+                    missing_texts.append(t)
 
         if missing_texts:
             embedder = self._get_embedder()
             computed = [list(map(float, v)) for v in embedder.embed(missing_texts)]
-            for idx, text, vec in zip(missing_indices, missing_texts, computed):
-                results[idx] = vec
-                if len(self._EMBED_CACHE) >= self._CACHE_MAX_SIZE:
-                    try:
-                        first_k = next(iter(self._EMBED_CACHE))
-                        self._EMBED_CACHE.pop(first_k, None)
-                    except StopIteration:
-                        pass
-                self._EMBED_CACHE[text] = vec
+            with self._CACHE_LOCK:
+                for idx, text, vec in zip(missing_indices, missing_texts, computed):
+                    results[idx] = vec
+                    key = (self.model_name, text)
+                    self._EMBED_CACHE[key] = vec
+                    self._EMBED_CACHE.move_to_end(key)
+                    while len(self._EMBED_CACHE) > self._CACHE_MAX_SIZE:
+                        self._EMBED_CACHE.popitem(last=False)
 
         return [r for r in results if r is not None]
 
@@ -281,18 +322,16 @@ class VectorSearchEngine:
 
         metadata_str = json.dumps(metadata, ensure_ascii=False) if metadata else None
 
-        async with self._lock:
+        async with self._get_lock():
             def _sync_add():
                 conn = self._conn
                 assert conn is not None
 
                 if _HAS_SQLITE_VEC:
                     # Upsert into sqlite-vec virtual table
+                    conn.execute(f"DELETE FROM {self._vector_table} WHERE doc_id = ?;", (doc_id,))
                     conn.execute(
-                        "DELETE FROM vec_documents WHERE doc_id = ?;", (doc_id,)
-                    )
-                    conn.execute(
-                        "INSERT INTO vec_documents (doc_id, embedding) VALUES (?, ?);",
+                        f"INSERT INTO {self._vector_table} (doc_id, embedding) VALUES (?, ?);",
                         (doc_id, _encode_vector(vec)),
                     )
                     conn.execute(
@@ -348,7 +387,7 @@ class VectorSearchEngine:
         q_vector = await asyncio.to_thread(self._embed, [query])
         q_vec = q_vector[0]
 
-        async with self._lock:
+        async with self._get_lock():
             def _sync_search():
                 conn = self._conn
                 assert conn is not None
@@ -356,9 +395,9 @@ class VectorSearchEngine:
                 if _HAS_SQLITE_VEC:
                     # sqlite-vec KNN query
                     rows = conn.execute(
-                        """
+                        f"""
                         SELECT v.doc_id, m.text, m.metadata, v.distance
-                        FROM vec_documents v
+                        FROM {self._vector_table} v
                         JOIN doc_metadata m ON m.doc_id = v.doc_id
                         WHERE v.embedding MATCH ?
                           AND k = ?
@@ -369,9 +408,8 @@ class VectorSearchEngine:
 
                     results = []
                     for row in rows:
-                        # For normalized vectors: cosine_sim = 1 - (L2_distance^2) / 2
                         dist = float(row["distance"])
-                        score = max(0.0, 1.0 - (dist * dist) / 2.0)
+                        score = max(-1.0, min(1.0, 1.0 - dist)) if self._vector_metric == "cosine" else max(0.0, 1.0 - (dist * dist) / 2.0)
                         if score < min_score:
                             continue
                         meta = None
@@ -413,38 +451,48 @@ class VectorSearchEngine:
     async def delete_document(self, doc_id: str) -> bool:
         """Removes a document from the index. Returns True if found and deleted."""
         await self.connect()
-        async with self._lock:
-            conn = self._conn
-            assert conn is not None
+        async with self._get_lock():
+            def _sync_delete() -> bool:
+                conn = self._conn
+                assert conn is not None
 
-            if _HAS_SQLITE_VEC:
-                conn.execute("DELETE FROM vec_documents WHERE doc_id = ?;", (doc_id,))
-                cur = conn.execute(
-                    "DELETE FROM doc_metadata WHERE doc_id = ?;", (doc_id,)
-                )
-                conn.commit()
-                return (cur.rowcount or 0) > 0
-            else:
-                before = len(self._fallback_docs)
-                self._fallback_docs = [d for d in self._fallback_docs if d["id"] != doc_id]
-                return len(self._fallback_docs) < before
+                if _HAS_SQLITE_VEC:
+                    conn.execute(f"DELETE FROM {self._vector_table} WHERE doc_id = ?;", (doc_id,))
+                    cur = conn.execute(
+                        "DELETE FROM doc_metadata WHERE doc_id = ?;", (doc_id,)
+                    )
+                    conn.commit()
+                    return (cur.rowcount or 0) > 0
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM doc_metadata WHERE doc_id = ?;", (doc_id,)
+                    )
+                    conn.commit()
+                    before = len(self._fallback_docs)
+                    self._fallback_docs = [d for d in self._fallback_docs if d["id"] != doc_id]
+                    return (cur.rowcount or 0) > 0 or len(self._fallback_docs) < before
+
+            return await asyncio.to_thread(_sync_delete)
 
     async def document_count(self) -> int:
         """Returns the number of indexed documents."""
         await self.connect()
-        async with self._lock:
-            conn = self._conn
-            assert conn is not None
+        async with self._get_lock():
+            def _sync_count() -> int:
+                conn = self._conn
+                assert conn is not None
 
-            if _HAS_SQLITE_VEC:
                 row = conn.execute("SELECT COUNT(*) FROM doc_metadata;").fetchone()
-                return row[0] if row else 0
-            else:
-                return len(self._fallback_docs)
+                db_count = int(row[0]) if row else 0
+                if _HAS_SQLITE_VEC:
+                    return db_count
+                return max(db_count, len(self._fallback_docs)) if self._fallback_docs else db_count
+
+            return await asyncio.to_thread(_sync_count)
 
     async def close(self) -> None:
         """Closes the SQLite connection and truncates the WAL log."""
-        async with self._lock:
+        async with self._get_lock():
             if self._conn is not None:
                 def _sync_close():
                     if self._conn is not None:
@@ -456,6 +504,7 @@ class VectorSearchEngine:
                         self._conn.close()
                         self._conn = None
                 await asyncio.to_thread(_sync_close)
+                self._connection_loop = None
                 logger.debug("VectorSearchEngine closed with WAL truncation.")
 
     # ------------------------------------------------------------------

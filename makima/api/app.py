@@ -10,7 +10,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import json
+import mimetypes
 import os
+import re
+import sqlite3
 import tempfile
 import time
 import uuid
@@ -21,10 +24,12 @@ from typing import Any, Dict, List, Literal, Optional
 import psutil
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import makima
+from makima.config import get_settings as get_app_settings
 from makima.core.http_pool import close_shared_client, get_shared_client
 from makima.api.ws import router as ws_router
 from makima.api.voice_ws import router as voice_ws_router
@@ -33,11 +38,23 @@ from makima.core.engine import HermesAgentEngine
 from makima.provider.adapters.base import Message
 from makima.provider.cache import get_cache_manager
 from makima.provider.router import ParetoRouter
-from makima.runtime import build_engine, build_plugin_manager, build_registry, load_session_messages
+from makima.runtime import (
+    build_engine,
+    build_plugin_manager,
+    build_registry,
+    filter_poisoned_history,
+    load_session_messages,
+    rehydrate_session_store_messages,
+)
+from makima.tools.filesystem.safe_io import (
+    BoundaryTraversalError,
+    ProtectedCredentialError,
+    get_workspace_dir,
+    resolve_safe_path,
+)
 from makima.tools.registry import ToolRegistry, get_registry
-from makima.tools.selection import ToolExecutionGateway
+from makima.tools.selection import ToolExecutionGateway, classify_tool_risk
 from makima.plugins import PluginManifest
-from makima.voice.gemini_live import DEFAULT_LIVE_MODEL
 
 logger = logging.getLogger("makima.api.app")
 
@@ -84,6 +101,7 @@ class SettingsPatch(BaseModel):
     followup_window_s: Optional[float] = Field(default=None, ge=1.0, le=30.0)
     auto_listen_on_start: Optional[bool] = None
     voice_name: Optional[str] = Field(default=None, max_length=64)
+    voice_model: Optional[str] = Field(default=None, max_length=128)
     voice_speed: Optional[float] = Field(default=None, ge=0.5, le=2.0)
     ws_url: Optional[str] = Field(default=None, max_length=512)
     system_prompt: Optional[str] = Field(default=None, max_length=8000)
@@ -120,6 +138,7 @@ class PluginInstallRequest(BaseModel):
     command: Optional[str] = None
     args: List[str] = Field(default_factory=list)
     env: Dict[str, str] = Field(default_factory=dict)
+    env_allowlist: List[str] = Field(default_factory=list)
     auth_type: str = "none"
     token: Optional[str] = None
     header_name: Optional[str] = None
@@ -129,10 +148,12 @@ class PluginConfigureRequest(BaseModel):
     token: Optional[str] = Field(default=None, max_length=2048)
     header_name: Optional[str] = Field(default=None, max_length=128)
     env: Optional[Dict[str, str]] = None
+    env_allowlist: Optional[List[str]] = None
 
 
 class PluginToggleRequest(BaseModel):
     enabled: bool
+    trusted: Optional[bool] = None
 
 
 class ClaudeImportRequest(BaseModel):
@@ -153,19 +174,26 @@ class SessionPatch(BaseModel):
     archived: Optional[bool] = None
 
 
+def _state_dir() -> Path:
+    configured = os.getenv("MAKIMA_STATE_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / ".makima" / "state"
+
+
 def _ui_state_path() -> Path:
     """Return the user-scoped state path, overridable for tests and deployments."""
     configured = os.getenv("MAKIMA_UI_STATE_PATH")
     if configured:
         return Path(configured)
-    return Path.home() / ".makima" / "state" / "ui_state.json"
+    return _state_dir() / "ui_state.json"
 
 
 def _session_db_path() -> Path:
     configured = os.getenv("MAKIMA_SESSION_DB_PATH")
     if configured:
         return Path(configured)
-    return Path.home() / ".makima" / "state" / "sessions.sqlite3"
+    return _state_dir() / "sessions.sqlite3"
 
 
 def _allowed_ui_origins() -> list[str]:
@@ -173,10 +201,39 @@ def _allowed_ui_origins() -> list[str]:
     configured = os.getenv("MAKIMA_UI_ALLOWED_ORIGINS", "")
     if configured.strip():
         return [item.strip().rstrip("/") for item in configured.split(",") if item.strip()]
-    return [
-        "http://127.0.0.1:8000", "http://localhost:8000",
-        "http://127.0.0.1:5173", "http://localhost:5173",
-    ]
+
+    ports: list[int] = []
+    try:
+        gateway_cfg = get_app_settings().gateway
+        gw_port = int(getattr(gateway_cfg, "port", 8080))
+        if 1 <= gw_port <= 65535:
+            ports.append(gw_port)
+        gw_host = str(getattr(gateway_cfg, "host", "") or "").strip()
+    except Exception:
+        gw_host = ""
+
+    for env_key in ("MAKIMA_PORT", "PORT"):
+        raw_port = os.getenv(env_key, "").strip()
+        if raw_port.isdigit():
+            parsed_port = int(raw_port)
+            if 1 <= parsed_port <= 65535 and parsed_port not in ports:
+                ports.append(parsed_port)
+
+    for default_port in (8000, 5173):
+        if default_port not in ports:
+            ports.append(default_port)
+
+    hosts = ["127.0.0.1", "localhost"]
+    if gw_host and gw_host not in {"0.0.0.0", "::", "*"} and gw_host not in hosts:
+        hosts.append(gw_host)
+
+    origins: list[str] = []
+    for port in ports:
+        for host in hosts:
+            origin = f"http://{host}:{port}"
+            if origin not in origins:
+                origins.append(origin)
+    return origins
 
 
 def _ui_dist_path() -> Path:
@@ -295,6 +352,11 @@ def create_app(
 
         # 2. Provider client pools
         if hasattr(app.state, "engine") and app.state.engine:
+            if hasattr(app.state.engine, "stop_memory_consolidation"):
+                try:
+                    await app.state.engine.stop_memory_consolidation()
+                except Exception as exc:
+                    logger.debug(f"Error stopping memory consolidation: {exc}")
             if hasattr(app.state.engine, "router") and app.state.engine.router:
                 if hasattr(app.state.engine.router, "close"):
                     try:
@@ -310,12 +372,21 @@ def create_app(
                     await app.state.engine.episodic_memory.close()
                 except Exception as exc:
                     logger.debug(f"Error closing episodic memory: {exc}")
+            if getattr(app.state.engine, "core_store", None) is not None:
+                try:
+                    await app.state.engine.core_store.close()
+                except Exception as exc:
+                    logger.debug(f"Error closing core memory store: {exc}")
+            if getattr(app.state.engine, "vector_search", None) is not None:
+                try:
+                    await app.state.engine.vector_search.close()
+                except Exception as exc:
+                    logger.debug(f"Error closing vector memory: {exc}")
 
         # 4. Browser child processes
         try:
             from makima.tools.browser import automation
-            if getattr(automation, "_BROWSER_CONTROLLER", None) is not None:
-                await automation._BROWSER_CONTROLLER.close()
+            await automation.close_browser_controller()
         except Exception as exc:
             logger.debug(f"Error closing browser controller: {exc}")
 
@@ -377,6 +448,7 @@ def create_app(
         "followup_window_s": 10.0,
         "auto_listen_on_start": True,
         "voice_name": "",
+        "voice_model": "",
         "voice_speed": 1.0,
         "ws_url": "/ws",
         "system_prompt": "",
@@ -391,6 +463,7 @@ def create_app(
         })
     app_connectors = {
         "whatsapp": ("WhatsApp Web", "messaging", "phone", "Send and receive WhatsApp messages through the connected desktop session."),
+        "telegram": ("Telegram", "messaging", "token", "Send and receive Telegram bot messages and notifications."),
         "github": ("GitHub", "developer", "token", "Repositories, pull requests, commits, issues, and code review."),
         "gdrive": ("Google Drive & Docs", "productivity", "oauth", "Search, read, and work with cloud documents and files."),
         "gmail": ("Gmail", "messaging", "oauth", "Search mail, draft replies, and prepare messages for approval."),
@@ -783,7 +856,8 @@ def create_app(
             tool = tool_objects.get(name)
             description = fn.get("description", "")
             text = f"{name} {description}".lower()
-            is_destructive = any(word in text for word in ("delete", "remove", "send", "write", "execute", "shutdown"))
+            risk_info = classify_tool_risk(name, None, tool_obj=tool)
+            is_destructive = bool(risk_info.get("destructive"))
             tags = list(getattr(tool, "tags", []) or [])
             category = tags[0] if tags else ("system" if any(x in text for x in ("file", "desktop", "shell")) else "general")
             tools.append({
@@ -791,6 +865,8 @@ def create_app(
                 "enabled": name not in request.app.state.disabled_tools,
                 "category": category,
                 "is_destructive": is_destructive,
+                "risk_level": risk_info.get("risk_level", "low"),
+                "requires_approval": bool(risk_info.get("requires_approval")),
                 "live": True,
                 "source": "native",
                 "status": "disabled" if name in request.app.state.disabled_tools else "ready",
@@ -824,13 +900,22 @@ def create_app(
             "status": "ready" if tool_name not in request.app.state.disabled_tools else "disabled",
         }
 
+    def _serialize_plugin(manifest: PluginManifest) -> Dict[str, Any]:
+        """Serialize PluginManifest for UI without leaking secret tokens."""
+        data = manifest.to_dict()
+        header_name = (manifest.auth_config or {}).get("header_name")
+        if header_name:
+            data["header_name"] = str(header_name)
+        return data
+
     @app.get("/api/plugins", tags=["Plugins"])
     async def list_plugins(request: Request) -> Dict[str, Any]:
         """List all installed plugins (Local, MCP, OpenAPI actions)."""
         pm = request.app.state.plugin_manager
+        items = pm.manifests()
         return {
-            "plugins": [m.to_dict() for m in pm.manifests()],
-            "count": len(pm.manifests()),
+            "plugins": [_serialize_plugin(m) for m in items],
+            "count": len(items),
         }
 
     @app.get("/api/plugins/catalog", tags=["Plugins"])
@@ -872,18 +957,11 @@ def create_app(
         
         plugin_id = body.id or body.name.lower().replace(" ", "_")
         auth_cfg = {}
-        if body.header_name:
-            auth_cfg["header_name"] = body.header_name
+        if body.header_name and body.header_name.strip():
+            auth_cfg["header_name"] = body.header_name.strip()
 
         target_env = dict(body.env or {})
-        token_to_save = body.token
-        if "github" in (plugin_id + " " + body.name).lower():
-            saved_token = token_to_save or os.getenv("GITHUB_TOKEN") or os.getenv("GITHUB_PERSONAL_ACCESS_TOKEN") or ""
-            if saved_token:
-                target_env["GITHUB_PERSONAL_ACCESS_TOKEN"] = saved_token
-                target_env["GITHUB_TOKEN"] = saved_token
-                if not token_to_save:
-                    token_to_save = saved_token
+        token_to_save = body.token.strip() if body.token and body.token.strip() else None
 
         manifest = PluginManifest(
             id=plugin_id,
@@ -899,83 +977,132 @@ def create_app(
             command=body.command,
             args=tuple(body.args),
             env=target_env or None,
+            env_allowlist=tuple(body.env_allowlist or ()),
             auth_type=body.auth_type,
             auth_config=auth_cfg,
         )
-        
-        pm.save_manifest(manifest, secret_token=token_to_save)
+
+        try:
+            saved = pm.save_manifest(manifest, secret_token=token_to_save)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         await pm.load_all(reg)
-        refreshed = pm.get_manifest(plugin_id) or manifest
+        refreshed = pm.get_manifest(saved.id or saved.name) or saved
         return {
             "ok": True,
-            "plugin": refreshed.to_dict(),
+            "plugin": _serialize_plugin(refreshed),
             "message": f"Plugin '{body.name}' installed and activated.",
         }
 
     @app.post("/api/plugins/{plugin_id}/toggle", tags=["Plugins"])
     async def toggle_plugin(request: Request, plugin_id: str, body: PluginToggleRequest) -> Dict[str, Any]:
-        """Toggles enablement of an installed plugin."""
+        """Toggles enablement (and explicit user trust when enabling) of an installed plugin."""
         pm = request.app.state.plugin_manager
-        manifest = pm.get_manifest(plugin_id)
+        try:
+            manifest = pm.get_manifest(plugin_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not manifest:
             raise HTTPException(status_code=404, detail=f"Plugin '{plugin_id}' not found.")
-        
-        updated = PluginManifest(
-            **{**manifest.__dict__, "enabled": body.enabled}
+
+        next_trusted = (
+            body.trusted
+            if body.trusted is not None
+            else (True if body.enabled else manifest.trusted)
         )
-        pm.save_manifest(updated)
+        updated = PluginManifest(
+            **{**manifest.__dict__, "enabled": body.enabled, "trusted": next_trusted}
+        )
+        try:
+            saved = pm.save_manifest(updated)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         reg: ToolRegistry = request.app.state.registry or get_registry(auto_discover=True)
         await pm.load_all(reg)
-        return {"ok": True, "plugin": updated.to_dict(), "enabled": body.enabled}
+        refreshed = pm.get_manifest(saved.id or saved.name) or saved
+        return {"ok": True, "plugin": _serialize_plugin(refreshed), "enabled": body.enabled}
 
     @app.post("/api/plugins/{plugin_id}/configure", tags=["Plugins"])
     async def configure_plugin(request: Request, plugin_id: str, body: PluginConfigureRequest) -> Dict[str, Any]:
         """Updates credentials or environment variables for a plugin."""
         pm = request.app.state.plugin_manager
-        manifest = pm.get_manifest(plugin_id)
+        try:
+            manifest = pm.get_manifest(plugin_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not manifest:
             raise HTTPException(status_code=404, detail=f"Plugin '{plugin_id}' not found.")
 
         updated_auth = dict(manifest.auth_config)
-        if body.header_name:
-            updated_auth["header_name"] = body.header_name
-        
+        if body.header_name is not None:
+            cleaned_header = body.header_name.strip()
+            if cleaned_header:
+                updated_auth["header_name"] = cleaned_header
+            else:
+                updated_auth.pop("header_name", None)
+
         updated_env = dict(manifest.env or {})
         if body.env:
             updated_env.update(body.env)
 
-        updated = PluginManifest(
-            **{**manifest.__dict__, "auth_config": updated_auth, "env": updated_env or None}
+        updated_allowlist = (
+            tuple(body.env_allowlist)
+            if body.env_allowlist is not None
+            else tuple(getattr(manifest, "env_allowlist", ()) or ())
         )
-        pm.save_manifest(updated, secret_token=body.token)
+
+        updated = PluginManifest(
+            **{
+                **manifest.__dict__,
+                "auth_config": updated_auth,
+                "env": updated_env or None,
+                "env_allowlist": updated_allowlist,
+            }
+        )
+        cleaned_token = body.token.strip() if body.token and body.token.strip() else None
+        try:
+            saved = pm.save_manifest(updated, secret_token=cleaned_token)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         reg: ToolRegistry = request.app.state.registry or get_registry(auto_discover=True)
         await pm.load_all(reg)
-        return {"ok": True, "plugin": updated.to_dict(), "message": "Credentials updated successfully."}
+        refreshed = pm.get_manifest(saved.id or saved.name) or saved
+        return {"ok": True, "plugin": _serialize_plugin(refreshed), "message": "Credentials updated successfully."}
 
     @app.delete("/api/plugins/{plugin_id}", tags=["Plugins"])
     async def uninstall_plugin(request: Request, plugin_id: str) -> Dict[str, Any]:
         """Uninstalls and removes a plugin."""
         pm = request.app.state.plugin_manager
-        deleted = pm.delete_manifest(plugin_id)
+        try:
+            deleted = pm.delete_manifest(plugin_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Plugin '{plugin_id}' not found.")
         return {"ok": True, "message": f"Plugin '{plugin_id}' uninstalled."}
 
     @app.post("/api/plugins/import/claude", tags=["Plugins"])
     async def import_claude(request: Request, body: ClaudeImportRequest) -> Dict[str, Any]:
-        """Imports MCP servers from a Claude Desktop config JSON."""
+        """Imports MCP servers from a Claude Desktop config JSON (staged untrusted until enabled)."""
         from makima.plugins import import_claude_desktop_config
         manifests = import_claude_desktop_config(body.config)
         pm = request.app.state.plugin_manager
         reg: ToolRegistry = request.app.state.registry or get_registry(auto_discover=True)
+        saved_manifests = []
         for m in manifests:
-            pm.save_manifest(m)
+            try:
+                saved_manifests.append(pm.save_manifest(m))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         await pm.load_all(reg)
         return {
             "ok": True,
-            "imported_count": len(manifests),
-            "plugins": [m.to_dict() for m in manifests],
-            "message": f"Successfully imported {len(manifests)} MCP server(s) from Claude Desktop config.",
+            "imported_count": len(saved_manifests),
+            "plugins": [_serialize_plugin(m) for m in saved_manifests],
+            "message": (
+                f"Imported {len(saved_manifests)} MCP server(s) from Claude Desktop config. "
+                "Enable each server in the Installed tab to approve and connect."
+            ),
         }
 
     @app.post("/api/plugins/sync", tags=["Plugins"])
@@ -1016,7 +1143,8 @@ def create_app(
     @app.get("/api/diagnostics", tags=["System"])
     async def diagnostics(request: Request) -> Dict[str, Any]:
         """Return exportable, credential-free control-plane diagnostics."""
-        tel = __import__("makima.core.telemetry", fromlist=["get_telemetry"]).get_telemetry()
+        from makima.core.telemetry import get_telemetry
+        tel = get_telemetry()
         return {
             "health": await health_check(),
             "settings": dict(request.app.state.ui_settings),
@@ -1069,30 +1197,31 @@ def create_app(
         elif body.session_id:
             if eng and eng.episodic_memory is not None:
                 try:
-                    episodic_msgs = await load_session_messages(eng, body.session_id)
+                    episodic_msgs = await load_session_messages(
+                        eng,
+                        body.session_id,
+                        current_prompt=effective_prompt,
+                    )
                     if episodic_msgs:
-                        parsed_messages = episodic_msgs
+                        parsed_messages = filter_poisoned_history(episodic_msgs)
                 except Exception as exc:
                     logger.debug("Episodic history load in /api/chat skipped: %s", exc)
 
             if parsed_messages is None:
                 session = request.app.state.session_store.get_session(body.session_id)
                 if session is None:
-                    raise HTTPException(status_code=404, detail="Session not found.")
-                parsed_messages = []
-                for m in session.get("messages", []):
-                    role = m.get("role", "user")
-                    if role not in {"user", "assistant", "tool"}:
-                        continue
-                    msg_text = str(m.get("content") or "")
-                    parsed_messages.append(Message(role=role, content=msg_text))
-                    meta = m.get("metadata") if isinstance(m.get("metadata"), dict) else {}
-                    if role == "assistant":
-                        tool_trace = meta.get("tool_trace")
-                        if isinstance(tool_trace, list) and tool_trace:
-                            trace_str = "; ".join(str(t) for t in tool_trace[:8] if t)
-                            if trace_str:
-                                parsed_messages.append(Message(role="system", content=f"[System Telemetry: Prior turn executed {trace_str}]"))
+                    try:
+                        session = request.app.state.session_store.create_session(
+                            title=(effective_prompt or "API Chat")[:60],
+                            session_id=body.session_id,
+                        )
+                    except sqlite3.IntegrityError:
+                        session = request.app.state.session_store.get_session(body.session_id) or {"messages": []}
+                parsed_messages = rehydrate_session_store_messages(
+                    session.get("messages", []),
+                    allowed_roles=("user", "assistant", "tool"),
+                    strip_empty=False,
+                )
 
         try:
             reg = request.app.state.registry or get_registry(auto_discover=True)
@@ -1101,9 +1230,18 @@ def create_app(
             execution_gateway = ToolExecutionGateway(
                 reg,
                 lambda: getattr(request.app.state, "disabled_tools", set()),
+                approval_policy="fail_closed",
             )
             user_message_id = f"message_{uuid.uuid4().hex}"
             if body.session_id and effective_prompt:
+                if request.app.state.session_store.get_session(body.session_id) is None:
+                    try:
+                        request.app.state.session_store.create_session(
+                            title=effective_prompt[:60],
+                            session_id=body.session_id,
+                        )
+                    except sqlite3.IntegrityError:
+                        pass
                 request.app.state.session_store.add_message(
                     body.session_id,
                     user_message_id,
@@ -1116,7 +1254,8 @@ def create_app(
                 messages=parsed_messages,
                 system_prompt=body.system_prompt,
                 tools=execution_gateway,
-                task=body.task,
+                tool_executor=execution_gateway.execute,
+                task=body.task or "fast_chat",
                 temperature=body.temperature,
                 max_turns=body.max_turns,
                 session_id=body.session_id,
@@ -1173,10 +1312,67 @@ def create_app(
             logger.exception("Error executing chat request: %s", exc)
             raise HTTPException(status_code=500, detail="Makima could not complete this request.")
 
+    @app.get("/api/workspace/files/{file_path:path}", tags=["Files"])
+    async def serve_workspace_file(file_path: str) -> FileResponse:
+        """Serve generated documents and workspace artifacts inline with traversal protection."""
+        if not file_path or "\x00" in file_path:
+            raise HTTPException(status_code=403, detail="Invalid workspace file path.")
+        normalized_rel = file_path.replace("\\", "/")
+        candidate = Path(file_path)
+        if (
+            candidate.is_absolute()
+            or candidate.drive
+            or candidate.anchor
+            or re.match(r"^[A-Za-z]:", file_path)
+            or normalized_rel.startswith("/")
+            or ".." in normalized_rel.split("/")
+        ):
+            raise HTTPException(status_code=403, detail="Workspace path traversal is not permitted.")
+        try:
+            ws_dir = get_workspace_dir().resolve()
+            target = resolve_safe_path(file_path, workspace_dir=ws_dir)
+        except (BoundaryTraversalError, ProtectedCredentialError, ValueError) as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+
+        if not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail="Workspace file not found.")
+
+        suffix = target.suffix.lower()
+        if suffix == ".pdf":
+            media_type = "application/pdf"
+        elif suffix in {".html", ".htm"}:
+            media_type = "text/html; charset=utf-8"
+        else:
+            media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+
+        safe_name = target.name.replace('"', "").replace("\r", "").replace("\n", "") or "artifact"
+        return FileResponse(
+            path=str(target),
+            media_type=media_type,
+            filename=safe_name,
+            content_disposition_type="inline",
+        )
+
     # API and WebSocket routes above take precedence over the built command deck.
     # A missing frontend build must never block an API-only deployment.
     dist = (ui_dist_path or _ui_dist_path()).resolve()
-    if os.getenv("MAKIMA_SERVE_UI", "1").lower() not in {"0", "false", "no"} and dist.is_dir() and (dist / "index.html").is_file():
-        app.mount("/", StaticFiles(directory=str(dist), html=True), name="makima-ui")
+    if os.getenv("MAKIMA_SERVE_UI", "1").lower() not in {"0", "false", "no"}:
+        if dist.is_dir() and (dist / "index.html").is_file():
+            app.mount("/", StaticFiles(directory=str(dist), html=True), name="makima-ui")
+        else:
+            @app.get("/", response_class=HTMLResponse, include_in_schema=False)
+            async def ui_fallback_guidance() -> HTMLResponse:
+                return HTMLResponse(
+                    content=(
+                        "<!doctype html><html><head><meta charset='utf-8'>"
+                        "<title>Makima Backend Server Active</title></head>"
+                        "<body style='font-family:system-ui,sans-serif;padding:2rem;background:#0d0b18;color:#f3effa'>"
+                        "<h1>Makima Backend Server Active</h1>"
+                        "<p>The API server is running, but the frontend build output was not found.</p>"
+                        "<p>Build the UI bundle with: <code>npm run build --prefix apps/chat_ui</code></p>"
+                        "</body></html>"
+                    ),
+                    status_code=200,
+                )
 
     return app

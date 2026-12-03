@@ -7,6 +7,7 @@ the API boundary before they reach SQLite.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import time
@@ -43,7 +44,7 @@ class SessionStore:
         return connection
 
     def _initialize(self) -> None:
-        with self._connect() as db:
+        with contextlib.closing(self._connect()) as db, db:
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS projects (
@@ -97,7 +98,7 @@ class SessionStore:
     ) -> Dict[str, Any]:
         target_id = session_id or f"session_{uuid.uuid4().hex}"
         now = _now()
-        with self._connect() as db:
+        with contextlib.closing(self._connect()) as db, db:
             db.execute(
                 "INSERT INTO sessions(id, title, project_id, active_backend, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (target_id, _clean_title(title), project_id, str(active_backend or "")[:160], now, now),
@@ -113,7 +114,7 @@ class SessionStore:
             where.append("(s.title LIKE ? OR EXISTS (SELECT 1 FROM messages qm WHERE qm.session_id = s.id AND qm.content LIKE ?))")
             like = f"%{query}%"
             params.extend([like, like])
-        with self._connect() as db:
+        with contextlib.closing(self._connect()) as db, db:
             rows = db.execute(
                 f"""SELECT s.*, COUNT(m.id) AS message_count,
                     (SELECT content FROM messages pm WHERE pm.session_id = s.id ORDER BY pm.created_at DESC LIMIT 1) AS preview
@@ -125,7 +126,7 @@ class SessionStore:
         return [self._session_row(row) for row in rows]
 
     def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
-        with self._connect() as db:
+        with contextlib.closing(self._connect()) as db, db:
             row = db.execute(
                 """SELECT s.*, COUNT(m.id) AS message_count,
                    (SELECT content FROM messages pm WHERE pm.session_id = s.id ORDER BY pm.created_at DESC LIMIT 1) AS preview
@@ -160,21 +161,21 @@ class SessionStore:
                 values[key] = int(bool(values[key]))
         values["updated_at"] = _now()
         assignments = ", ".join(f"{key} = ?" for key in values)
-        with self._connect() as db:
+        with contextlib.closing(self._connect()) as db, db:
             cursor = db.execute(f"UPDATE sessions SET {assignments} WHERE id = ?", (*values.values(), session_id))
             if cursor.rowcount == 0:
                 return None
         return self.get_session(session_id)
 
     def delete_session(self, session_id: str) -> bool:
-        with self._connect() as db:
+        with contextlib.closing(self._connect()) as db, db:
             cursor = db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             return cursor.rowcount > 0
 
     def add_message(self, session_id: str, message_id: str, role: str, content: str, parent_message_id: Optional[str] = None, variant_id: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None) -> bool:
         if role not in {"user", "assistant", "system"}:
             raise ValueError("Unsupported message role")
-        with self._connect() as db:
+        with contextlib.closing(self._connect()) as db, db:
             exists = db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
             if exists is None:
                 return False

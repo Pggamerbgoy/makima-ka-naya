@@ -9,12 +9,18 @@ from makima.memory.state import StateMemory, DEFAULT_USER_TEMPLATE, DEFAULT_MEMO
 from makima.memory.episodic import EpisodicMemory
 from makima.memory.vector_search import VectorSearchEngine
 from makima.memory.reflection import ImplicitPreferenceLearner
+from makima.memory.core_store import CoreMemoryStore
+from makima.memory.hybrid_retriever import HybridMemoryRetriever
+from makima.memory.sleep_consolidator import SleepTimeConsolidator
 
 __all__ = [
     "StateMemory",
     "EpisodicMemory",
     "VectorSearchEngine",
     "ImplicitPreferenceLearner",
+    "CoreMemoryStore",
+    "HybridMemoryRetriever",
+    "SleepTimeConsolidator",
     "DEFAULT_USER_TEMPLATE",
     "DEFAULT_MEMORY_TEMPLATE",
 ]

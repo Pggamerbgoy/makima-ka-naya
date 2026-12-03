@@ -1,19 +1,21 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
-  ArrowRight,
   Check,
   CheckCircle2,
-  Code2,
-  Cpu,
+  Coins,
+  Database,
   ExternalLink,
   Eye,
   EyeOff,
+  GitBranch,
   Globe,
   Key,
   Layers,
   Loader2,
+  Newspaper,
   Plus,
+  Puzzle,
   RefreshCw,
   Search,
   Store,
@@ -25,7 +27,7 @@ import {
 } from 'lucide-react';
 import { api, userFacingError } from '../api';
 import type { DiscoveryResult, PluginCatalogItem, PluginItem } from '../types';
-import { Button, StatusBadge, Toggle } from './ui';
+import { Button, EmptyState, Toggle } from './ui';
 import { ErrorBoundary } from './ErrorBoundary';
 
 function getDisplayUrl(val: unknown): string {
@@ -39,54 +41,86 @@ function getDisplayUrl(val: unknown): string {
   return '';
 }
 
+function safeExternalUrl(rawUrl: string): string | undefined {
+  if (!rawUrl) return undefined;
+  try {
+    const parsed = new URL(rawUrl, window.location.href);
+    const local = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+    if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && local)) {
+      return parsed.href;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function resolveFallbackIcon(id: string, kind?: string, category?: string) {
+  const key = `${id} ${kind ?? ''} ${category ?? ''}`.toLowerCase();
+  if (key.includes('github') || key.includes('git')) return GitBranch;
+  if (key.includes('sqlite') || key.includes('db') || key.includes('database')) return Database;
+  if (key.includes('coin') || key.includes('finance')) return Coins;
+  if (key.includes('news')) return Newspaper;
+  if (key.includes('weather') || key.includes('fetch') || key.includes('openapi') || key.includes('web')) return Globe;
+  return Puzzle;
+}
+
 function PluginLogo({
+  id = '',
+  kind,
+  category,
   icon,
   homepage,
   baseUrl,
   name,
-  className = 'w-9 h-9',
 }: {
+  id?: string;
+  kind?: string;
+  category?: string;
   icon?: string;
   homepage?: string;
   baseUrl?: string;
   name: string;
-  className?: string;
 }) {
   const [imgFailed, setImgFailed] = useState(false);
 
-  const isUrl = typeof icon === 'string' && (
-    icon.startsWith('http://') ||
-    icon.startsWith('https://') ||
-    icon.startsWith('data:image/') ||
-    icon.startsWith('/')
-  );
+  const isUrl =
+    typeof icon === 'string' &&
+    (icon.startsWith('https://') ||
+      icon.startsWith('http://localhost') ||
+      icon.startsWith('http://127.0.0.1') ||
+      icon.startsWith('data:image/') ||
+      icon.startsWith('/'));
 
-  const linkUrl = getDisplayUrl(homepage || baseUrl);
-  const domain = linkUrl ? linkUrl.replace(/^https?:\/\//i, '').split('/')[0] : '';
-  const domainFavicon = domain && !domain.includes('localhost') && !domain.includes('127.0.0.1')
-    ? `https://www.google.com/s2/favicons?domain=${domain}&sz=64`
-    : '';
+  const linkUrl = safeExternalUrl(getDisplayUrl(homepage || baseUrl));
+  let domain = '';
+  if (linkUrl) {
+    try {
+      domain = new URL(linkUrl).hostname;
+    } catch {
+      domain = '';
+    }
+  }
+  const domainFavicon =
+    domain && domain !== 'localhost' && domain !== '127.0.0.1'
+      ? `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=64`
+      : '';
 
-  const activeImgSrc = (!imgFailed && isUrl) ? icon : (!imgFailed && domainFavicon) ? domainFavicon : null;
+  const activeImgSrc = !imgFailed && isUrl ? icon : !imgFailed && domainFavicon ? domainFavicon : null;
+  const FallbackIcon = resolveFallbackIcon(id, kind, category);
 
-  if (activeImgSrc) {
-    return (
-      <div className={`${className} rounded-xl bg-white/[0.04] p-1 border border-white/10 flex items-center justify-center shrink-0 shadow-sm overflow-hidden`}>
+  return (
+    <div className="mk-plugin-logo">
+      {activeImgSrc ? (
         <img
           src={activeImgSrc}
-          alt={name}
-          className="w-full h-full object-contain rounded-lg"
+          alt={`${name} icon`}
           loading="lazy"
           onError={() => setImgFailed(true)}
         />
-      </div>
-    );
-  }
-
-  const displayEmoji = (icon && !isUrl) ? icon : '🧩';
-  return (
-    <div className={`${className} rounded-xl bg-gradient-to-br from-violet-500/15 via-white/[0.03] to-purple-500/10 border border-violet-500/20 flex items-center justify-center shrink-0 shadow-sm text-lg select-none`}>
-      {displayEmoji}
+      ) : (
+        <FallbackIcon size={18} className="mk-accent-icon" aria-hidden="true" />
+      )}
     </div>
   );
 }
@@ -105,8 +139,8 @@ const FALLBACK_CATALOG: PluginCatalogItem[] = [
     name: 'Open-Meteo Weather',
     category: 'Data & Environment',
     kind: 'openapi',
-    description: 'Accurate worldwide weather forecast, temperature, humidity, wind, and precipitation. No API key needed.',
-    icon: '🌤️',
+    description:
+      'Accurate worldwide weather forecast, temperature, humidity, wind, and precipitation. No API key needed.',
     author: 'Open-Meteo',
     homepage: 'https://open-meteo.com',
     base_url: 'https://api.open-meteo.com',
@@ -117,8 +151,8 @@ const FALLBACK_CATALOG: PluginCatalogItem[] = [
     name: 'CoinGecko Crypto',
     category: 'Finance & Web3',
     kind: 'openapi',
-    description: 'Live cryptocurrency prices, market caps, 24h volume, and market trends across thousands of tokens.',
-    icon: '🪙',
+    description:
+      'Live cryptocurrency prices, market caps, 24h volume, and market trends across thousands of tokens.',
     author: 'CoinGecko',
     homepage: 'https://coingecko.com',
     base_url: 'https://api.coingecko.com/api/v3',
@@ -129,8 +163,8 @@ const FALLBACK_CATALOG: PluginCatalogItem[] = [
     name: 'HackerNews Reader',
     category: 'Tech & News',
     kind: 'openapi',
-    description: 'Official Firebase HackerNews API for top stories, new items, and developer discussions.',
-    icon: '📰',
+    description:
+      'Official Firebase HackerNews API for top stories, new items, and developer discussions.',
     author: 'Y Combinator',
     homepage: 'https://news.ycombinator.com',
     base_url: 'https://hacker-news.firebaseio.com/v0',
@@ -141,8 +175,8 @@ const FALLBACK_CATALOG: PluginCatalogItem[] = [
     name: 'GitHub MCP Server',
     category: 'Developer Tools',
     kind: 'mcp_stdio',
-    description: 'Model Context Protocol server for inspecting repositories, issues, commits, and pull requests.',
-    icon: '🐙',
+    description:
+      'Model Context Protocol server for inspecting repositories, issues, commits, and pull requests.',
     author: 'Model Context Protocol',
     homepage: 'https://github.com/modelcontextprotocol/servers',
     command: 'npx',
@@ -155,8 +189,8 @@ const FALLBACK_CATALOG: PluginCatalogItem[] = [
     name: 'SQLite MCP Explorer',
     category: 'Databases',
     kind: 'mcp_stdio',
-    description: 'Directly execute read-only queries and inspect schema on local SQLite database files.',
-    icon: '🗄️',
+    description:
+      'Directly execute read-only queries and inspect schema on local SQLite database files.',
     author: 'Model Context Protocol',
     homepage: 'https://github.com/modelcontextprotocol/servers',
     command: 'uvx',
@@ -168,8 +202,8 @@ const FALLBACK_CATALOG: PluginCatalogItem[] = [
     name: 'Web Fetch & Markdown MCP',
     category: 'Web & Search',
     kind: 'mcp_stdio',
-    description: 'Fetches web pages and efficiently converts HTML to clean markdown for the AI model.',
-    icon: '🌐',
+    description:
+      'Fetches web pages and converts HTML to clean markdown for agent reasoning.',
     author: 'Model Context Protocol',
     homepage: 'https://github.com/modelcontextprotocol/servers',
     command: 'uvx',
@@ -196,21 +230,23 @@ export function PluginsModal({ isOpen, onClose, onToolsUpdated }: Props) {
   const [showToken, setShowToken] = useState(false);
   const [connecting, setConnecting] = useState(false);
 
-  // Tab 2: Config Drawer for Installed
+  // Tab 2: Config & Uninstall Confirm for Installed
   const [configuringPluginId, setConfiguringPluginId] = useState<string | null>(null);
+  const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(null);
   const [editToken, setEditToken] = useState('');
-  const [editHeaderName, setEditHeaderName] = useState('Authorization');
+  const [editHeaderName, setEditHeaderName] = useState('');
+  const [customHeaders, setCustomHeaders] = useState<Record<string, string>>({});
   const [savingKey, setSavingKey] = useState(false);
 
   // Tab 3: Marketplace
   const [installingCatalogId, setInstallingCatalogId] = useState<string | null>(null);
   const [marketSearch, setMarketSearch] = useState('');
-  const [registryUrl, setRegistryUrl] = useState(() => {
-    return localStorage.getItem('makima_marketplace_registry_url') || '';
-  });
-  const [registryInput, setRegistryInput] = useState(() => {
-    return localStorage.getItem('makima_marketplace_registry_url') || '';
-  });
+  const [registryUrl, setRegistryUrl] = useState(
+    () => localStorage.getItem('makima_marketplace_registry_url') || '',
+  );
+  const [registryInput, setRegistryInput] = useState(
+    () => localStorage.getItem('makima_marketplace_registry_url') || '',
+  );
   const [showCustomRegistry, setShowCustomRegistry] = useState(false);
 
   // Tab 4: Claude Config Import
@@ -229,38 +265,90 @@ export function PluginsModal({ isOpen, onClose, onToolsUpdated }: Props) {
   const [importingClaude, setImportingClaude] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  useEffect(() => {
+    closeRef.current = onClose;
+  }, [onClose]);
 
-  const loadData = async (overrideRegistryUrl?: string) => {
-    setLoading(true);
-    setError('');
-    const activeRegistry = overrideRegistryUrl !== undefined ? overrideRegistryUrl : registryUrl;
-    try {
-      const pluginsPromise = api.plugins().catch(() => ({ plugins: [] }));
-      const catalogPromise = activeRegistry
-        ? api.pluginCatalog(activeRegistry)
-        : api.pluginCatalog().catch(() => ({ catalog: FALLBACK_CATALOG }));
+  const loadData = useCallback(
+    async (overrideRegistryUrl?: string) => {
+      setLoading(true);
+      setError('');
+      const activeRegistry = overrideRegistryUrl !== undefined ? overrideRegistryUrl : registryUrl;
+      try {
+        const pluginsPromise = api.plugins().catch(() => ({ plugins: [] }));
+        const catalogPromise = activeRegistry
+          ? api.pluginCatalog(activeRegistry)
+          : api.pluginCatalog().catch(() => ({ catalog: FALLBACK_CATALOG }));
 
-      const [pluginsRes, catalogRes] = await Promise.all([pluginsPromise, catalogPromise]);
-      setInstalled(pluginsRes.plugins || []);
-      if (catalogRes.catalog && catalogRes.catalog.length > 0) {
-        setCatalog(catalogRes.catalog);
-      } else if (!activeRegistry) {
-        setCatalog(FALLBACK_CATALOG);
-      } else {
-        setCatalog([]);
-        setError(`Custom registry at "${activeRegistry}" returned 0 plugins.`);
+        const [pluginsRes, catalogRes] = await Promise.all([pluginsPromise, catalogPromise]);
+        setInstalled(pluginsRes.plugins || []);
+        if (catalogRes.catalog && catalogRes.catalog.length > 0) {
+          setCatalog(catalogRes.catalog);
+        } else if (!activeRegistry) {
+          setCatalog(FALLBACK_CATALOG);
+        } else {
+          setCatalog([]);
+          setError(`Custom registry at "${activeRegistry}" returned 0 plugins.`);
+        }
+      } catch (err) {
+        setError(userFacingError(err, 'Failed to load plugins.'));
+        if (!activeRegistry) {
+          setCatalog((prev) => (prev.length > 0 ? prev : FALLBACK_CATALOG));
+        } else {
+          setCatalog([]);
+        }
+      } finally {
+        setLoading(false);
       }
-    } catch (err) {
-      setError(userFacingError(err, 'Failed to load plugins.'));
-      if (!activeRegistry) {
-        setCatalog((prev) => (prev.length > 0 ? prev : FALLBACK_CATALOG));
-      } else {
-        setCatalog([]);
+    },
+    [registryUrl],
+  );
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    void loadData();
+    const prevFocus = document.activeElement as HTMLElement | null;
+    const dialog = dialogRef.current;
+    if (!dialog) return undefined;
+
+    const focusable = () =>
+      Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+    const focusTimer = window.setTimeout(() => focusable()[0]?.focus(), 10);
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeRef.current();
+        return;
       }
-    } finally {
-      setLoading(false);
-    }
-  };
+      if (event.key !== 'Tab') return;
+      const items = focusable();
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    dialog.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      dialog.removeEventListener('keydown', handleKeyDown);
+      prevFocus?.focus?.();
+    };
+  }, [isOpen, loadData]);
+
+  if (!isOpen) return null;
 
   const handleApplyRegistry = async (url: string) => {
     const trimmed = url.trim();
@@ -272,31 +360,11 @@ export function PluginsModal({ isOpen, onClose, onToolsUpdated }: Props) {
     } else {
       localStorage.removeItem('makima_marketplace_registry_url');
       setShowCustomRegistry(false);
-      setSuccessMsg('Marketplace reset to official Makima curated registry.');
+      setSuccessMsg('Marketplace reset to curated Makima registry.');
     }
     await loadData(trimmed);
   };
 
-  useEffect(() => {
-    if (isOpen) {
-      loadData();
-    }
-  }, [isOpen]);
-
-  // Handle escape key
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isOpen) {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
-
-  if (!isOpen) return null;
-
-  // Actions
   const handleDiscover = async () => {
     if (!targetUrl.trim()) return;
     setDiscovering(true);
@@ -330,22 +398,27 @@ export function PluginsModal({ isOpen, onClose, onToolsUpdated }: Props) {
     setConnecting(true);
     setError('');
     try {
-      await api.installPlugin({
+      const usedHeader = authType === 'api_key' ? headerNameInput.trim() || undefined : undefined;
+      const res = await api.installPlugin({
         name: discoveryResult.name || 'Connected API',
         kind: 'openapi',
         description: discoveryResult.description,
-        icon: discoveryResult.icon || '🌐',
+        icon: discoveryResult.icon,
         spec_url: discoveryResult.spec_url,
         spec_raw: discoveryResult.spec_raw,
         base_url: discoveryResult.base_url,
         auth_type: authType,
         token: tokenInput.trim() || undefined,
-        header_name: authType === 'api_key' ? headerNameInput : undefined,
+        header_name: usedHeader,
       });
-      setSuccessMsg(`Successfully connected ${discoveryResult.name}! AI tools are now active.`);
+      if (usedHeader && res.plugin?.id) {
+        setCustomHeaders((prev) => ({ ...prev, [res.plugin.id]: usedHeader }));
+      }
+      setSuccessMsg(`Connected ${discoveryResult.name}. AI tools are now active.`);
       setDiscoveryResult(null);
       setTargetUrl('');
       setTokenInput('');
+      setHeaderNameInput('Authorization');
       await loadData();
       if (onToolsUpdated) await onToolsUpdated();
       setActiveTab('installed');
@@ -358,9 +431,14 @@ export function PluginsModal({ isOpen, onClose, onToolsUpdated }: Props) {
 
   const handleToggle = async (plugin: PluginItem) => {
     try {
-      await api.togglePlugin(plugin.id, !plugin.enabled);
+      const nextEnabled = !plugin.enabled;
+      const res = await api.togglePlugin(plugin.id, nextEnabled);
       setInstalled((prev) =>
-        prev.map((p) => (p.id === plugin.id ? { ...p, enabled: !p.enabled } : p))
+        prev.map((p) =>
+          p.id === plugin.id
+            ? { ...p, enabled: nextEnabled, trusted: res.plugin?.trusted ?? (nextEnabled ? true : p.trusted) }
+            : p,
+        ),
       );
       if (onToolsUpdated) await onToolsUpdated();
     } catch (err) {
@@ -369,10 +447,11 @@ export function PluginsModal({ isOpen, onClose, onToolsUpdated }: Props) {
   };
 
   const handleUninstall = async (pluginId: string) => {
-    if (!confirm('Are you sure you want to uninstall this plugin?')) return;
     try {
       await api.uninstallPlugin(pluginId);
       setInstalled((prev) => prev.filter((p) => p.id !== pluginId));
+      setConfirmUninstallId(null);
+      setSuccessMsg('Extension uninstalled.');
       if (onToolsUpdated) await onToolsUpdated();
     } catch (err) {
       setError(userFacingError(err, 'Could not uninstall plugin.'));
@@ -383,10 +462,17 @@ export function PluginsModal({ isOpen, onClose, onToolsUpdated }: Props) {
     setSavingKey(true);
     setError('');
     try {
-      await api.configurePlugin(pluginId, editToken.trim(), editHeaderName.trim());
+      const plugin = installed.find((p) => p.id === pluginId) as
+        | (PluginItem & { header_name?: string })
+        | undefined;
+      const existingPluginHeader = plugin?.header_name || customHeaders[pluginId] || '';
+      const resolvedHeader = editHeaderName.trim() || existingPluginHeader || 'Authorization';
+      await api.configurePlugin(pluginId, editToken.trim(), resolvedHeader);
+      setCustomHeaders((prev) => ({ ...prev, [pluginId]: resolvedHeader }));
       setConfiguringPluginId(null);
       setEditToken('');
-      setSuccessMsg('API credentials updated successfully.');
+      setEditHeaderName('');
+      setSuccessMsg('API credentials updated.');
       await loadData();
     } catch (err) {
       setError(userFacingError(err, 'Failed to save credentials.'));
@@ -400,7 +486,7 @@ export function PluginsModal({ isOpen, onClose, onToolsUpdated }: Props) {
     setError('');
     try {
       await api.installPlugin(item as Record<string, unknown>);
-      setSuccessMsg(`Installed ${item.name}!`);
+      setSuccessMsg(`Installed ${item.name}.`);
       await loadData();
       if (onToolsUpdated) await onToolsUpdated();
     } catch (err) {
@@ -416,7 +502,7 @@ export function PluginsModal({ isOpen, onClose, onToolsUpdated }: Props) {
     try {
       const parsed = JSON.parse(claudeJsonInput);
       const res = await api.importClaudeConfig(parsed);
-      setSuccessMsg(res.message || 'Imported MCP servers successfully!');
+      setSuccessMsg(res.message || 'Imported MCP servers.');
       await loadData();
       if (onToolsUpdated) await onToolsUpdated();
       setActiveTab('installed');
@@ -427,218 +513,206 @@ export function PluginsModal({ isOpen, onClose, onToolsUpdated }: Props) {
     }
   };
 
+  const filteredCatalog = catalog.filter((item) => {
+    if (!item) return false;
+    const q = marketSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      String(item.name || '').toLowerCase().includes(q) ||
+      String(item.category || '').toLowerCase().includes(q) ||
+      String(item.description || '').toLowerCase().includes(q)
+    );
+  });
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in"
+      className="mk-modal-backdrop"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <div
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        className="w-full max-w-4xl max-h-[90vh] flex flex-col bg-[#121316] border border-white/10 rounded-2xl shadow-2xl overflow-hidden"
+        aria-labelledby="makima-plugins-title"
+        className="mk-modal mk-plugins-dialog"
       >
-        {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-white/10 bg-white/[0.02]">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-violet-500/10 border border-violet-500/20 text-violet-400">
-              <Layers className="w-5 h-5" />
-            </div>
-            <div>
-              <h2 className="text-lg font-semibold text-white tracking-tight flex items-center gap-2">
-                Makima Extensibility Hub
-                <span className="text-xs px-2 py-0.5 rounded-full bg-violet-500/20 text-violet-300 font-mono">
-                  ChatGPT & MCP
-                </span>
-              </h2>
-              <p className="text-xs text-white/50">
-                Connect websites, REST APIs, OpenAPI 3.0 specs, and Claude Desktop MCP servers
-              </p>
-            </div>
+        <div className="mk-modal-head">
+          <div className="mk-modal-head-copy">
+            <span className="mk-modal-kicker">OpenAPI &amp; Model Context Protocol</span>
+            <h2 id="makima-plugins-title">Extensions Hub</h2>
           </div>
-          <button
-            onClick={onClose}
-            className="p-2 text-white/40 hover:text-white rounded-lg hover:bg-white/5 transition-colors"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="mk-modal-head-actions">
+            <span className="mk-chip-mini accent">{installed.length} installed</span>
+            <Button onClick={onClose} aria-label="Close extensions hub" title="Close extensions">
+              <X size={16} aria-hidden="true" />
+            </Button>
+          </div>
         </div>
 
-        {/* Navigation Tabs */}
-        <div className="flex items-center gap-1 px-6 pt-3 border-b border-white/5 bg-white/[0.01]">
+        <nav className="mk-modal-tabs" role="tablist" aria-label="Extension hub sections">
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'connect'}
+            className={`mk-modal-tab ${activeTab === 'connect' ? 'is-active' : ''}`}
             onClick={() => setActiveTab('connect')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-medium rounded-t-lg transition-all border-b-2 ${
-              activeTab === 'connect'
-                ? 'border-violet-500 text-white bg-white/5'
-                : 'border-transparent text-white/50 hover:text-white/80'
-            }`}
           >
-            <Globe className="w-4 h-4 text-emerald-400" />
-            Connect Website / OpenAPI
+            <Globe size={15} aria-hidden="true" />
+            <span>Connect OpenAPI</span>
           </button>
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'installed'}
+            className={`mk-modal-tab ${activeTab === 'installed' ? 'is-active' : ''}`}
             onClick={() => setActiveTab('installed')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-medium rounded-t-lg transition-all border-b-2 ${
-              activeTab === 'installed'
-                ? 'border-violet-500 text-white bg-white/5'
-                : 'border-transparent text-white/50 hover:text-white/80'
-            }`}
           >
-            <Wrench className="w-4 h-4 text-violet-400" />
-            Installed Extensions ({installed.length})
+            <Wrench size={15} aria-hidden="true" />
+            <span>Installed</span>
+            <span className="mk-tab-count">{installed.length}</span>
           </button>
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'marketplace'}
+            className={`mk-modal-tab ${activeTab === 'marketplace' ? 'is-active' : ''}`}
             onClick={() => {
               setActiveTab('marketplace');
               if (catalog.length === 0) void loadData();
             }}
-            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-medium rounded-t-lg transition-all border-b-2 ${
-              activeTab === 'marketplace'
-                ? 'border-violet-500 text-white bg-white/5'
-                : 'border-transparent text-white/50 hover:text-white/80'
-            }`}
           >
-            <Store className="w-4 h-4 text-amber-400" />
-            1-Click Marketplace ({catalog.length})
+            <Store size={15} aria-hidden="true" />
+            <span>Marketplace</span>
+            <span className="mk-tab-count">{catalog.length}</span>
           </button>
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'claude'}
+            className={`mk-modal-tab ${activeTab === 'claude' ? 'is-active' : ''}`}
             onClick={() => setActiveTab('claude')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-medium rounded-t-lg transition-all border-b-2 ${
-              activeTab === 'claude'
-                ? 'border-violet-500 text-white bg-white/5'
-                : 'border-transparent text-white/50 hover:text-white/80'
-            }`}
           >
-            <Terminal className="w-4 h-4 text-sky-400" />
-            Import Claude MCP
+            <Terminal size={15} aria-hidden="true" />
+            <span>Import MCP JSON</span>
           </button>
-        </div>
+        </nav>
 
-        {/* Feedback Messages */}
         {error && (
-          <div className="mx-6 mt-4 p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-300 text-xs flex items-center gap-2 animate-fade-in">
-            <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
-            <span>{error}</span>
+          <div className="mk-modal-alert" role="alert">
+            <div className="mk-inline-error">
+              <AlertCircle size={15} aria-hidden="true" />
+              <span>{error}</span>
+            </div>
           </div>
         )}
         {successMsg && (
-          <div className="mx-6 mt-4 p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-xs flex items-center gap-2 animate-fade-in">
-            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
-            <span>{successMsg}</span>
+          <div className="mk-modal-alert" role="status">
+            <div className="mk-inline-success">
+              <CheckCircle2 size={15} aria-hidden="true" />
+              <span>{successMsg}</span>
+            </div>
           </div>
         )}
 
-        {/* Content Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
-          {/* TAB 1: CONNECT WEBSITE / OPENAPI */}
+        <div className="mk-modal-body">
           {activeTab === 'connect' && (
-            <div className="space-y-6">
-              <div className="p-5 rounded-2xl bg-white/[0.02] border border-white/5 space-y-4">
-                <div>
-                  <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                    <Globe className="w-4 h-4 text-emerald-400" />
-                    Connect Website or REST API
-                  </h3>
-                  <p className="text-xs text-white/50 mt-1">
-                    Enter any website domain (e.g. <code className="text-emerald-400">api.weather.gov</code>) or direct OpenAPI 3.0 URL. Makima probes manifests, auto-synthesizes endpoints, and injects authentication securely.
-                  </p>
-                </div>
+            <div className="mk-plugin-stack">
+              <div className="mk-plugin-card">
+                <h3>Connect Website or REST API</h3>
+                <p className="mk-muted-copy">
+                  Enter any API domain (for example <code>api.weather.gov</code>) or direct OpenAPI
+                  3.0 JSON URL. Makima probes manifests and registers callable tools automatically.
+                </p>
 
-                <div className="flex gap-2">
-                  <div className="relative flex-1">
-                    <input
-                      type="text"
-                      placeholder="e.g. api.weather.gov or https://petstore.swagger.io/v2/swagger.json"
-                      value={targetUrl}
-                      onChange={(e) => setTargetUrl(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && handleDiscover()}
-                      className="w-full px-4 py-2.5 rounded-xl bg-black/40 border border-white/10 text-white placeholder-white/30 text-xs focus:outline-none focus:border-violet-500 transition-colors"
-                    />
-                  </div>
+                <div className="mk-inline-form">
+                  <input
+                    type="text"
+                    placeholder="api.weather.gov or https://petstore.swagger.io/v2/swagger.json"
+                    value={targetUrl}
+                    onChange={(e) => setTargetUrl(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && void handleDiscover()}
+                    aria-label="Target domain or OpenAPI URL"
+                  />
                   <Button
-                    onClick={handleDiscover}
+                    className="is-primary"
+                    onClick={() => void handleDiscover()}
                     disabled={discovering || !targetUrl.trim()}
-                    className="flex items-center gap-2 px-5 py-2.5 bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium rounded-xl transition-all"
                   >
-                    {discovering ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
-                    Discover & Inspect
+                    {discovering ? (
+                      <Loader2 size={14} className="mk-spin" aria-hidden="true" />
+                    ) : (
+                      <Search size={14} aria-hidden="true" />
+                    )}
+                    <span>Discover</span>
                   </Button>
                 </div>
 
-                <div className="flex items-center gap-2 text-[11px] text-white/40">
-                  <span>Popular quick links:</span>
+                <div className="mk-preset-links">
+                  <span className="mk-mono-meta">Quick presets:</span>
                   <button
+                    type="button"
+                    className="mk-link-btn"
                     onClick={() => setTargetUrl('api.weather.gov')}
-                    className="text-violet-400 hover:underline"
                   >
                     Weather.gov
                   </button>
-                  <span>•</span>
                   <button
+                    type="button"
+                    className="mk-link-btn"
                     onClick={() => setTargetUrl('https://petstore.swagger.io/v2/swagger.json')}
-                    className="text-violet-400 hover:underline"
                   >
                     Swagger Petstore
                   </button>
-                  <span>•</span>
                   <button
+                    type="button"
+                    className="mk-link-btn"
                     onClick={() => setTargetUrl('https://api.github.com')}
-                    className="text-violet-400 hover:underline"
                   >
                     GitHub REST
                   </button>
                 </div>
               </div>
 
-              {/* Discovery Result Preview */}
               {discoveryResult && (
-                <div className="p-5 rounded-2xl bg-emerald-500/[0.03] border border-emerald-500/20 space-y-4 animate-fade-in">
-                  <div className="flex items-start justify-between">
-                    <div>
-                      <div className="flex items-center gap-2.5">
-                        <PluginLogo
-                          icon={discoveryResult.icon}
-                          baseUrl={discoveryResult.base_url}
-                          name={discoveryResult.name}
-                          className="w-8 h-8"
-                        />
-                        <h4 className="text-sm font-semibold text-white">{discoveryResult.name}</h4>
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-mono">
-                          {discoveryResult.plugin_type === 'chatgpt_plugin' ? 'ChatGPT Plugin' : 'OpenAPI 3.0'}
-                        </span>
+                <div className="mk-plugin-card mk-discovery-card">
+                  <div className="mk-plugin-row-head">
+                    <div className="mk-plugin-identity">
+                      <PluginLogo
+                        id={discoveryResult.name}
+                        kind={discoveryResult.plugin_type}
+                        icon={discoveryResult.icon}
+                        baseUrl={discoveryResult.base_url}
+                        name={discoveryResult.name}
+                      />
+                      <div>
+                        <div className="mk-list-title">
+                          <strong>{discoveryResult.name}</strong>
+                          <span className="mk-chip-mini accent">
+                            {discoveryResult.plugin_type === 'chatgpt_plugin'
+                              ? 'ChatGPT Plugin'
+                              : 'OpenAPI 3.0'}
+                          </span>
+                        </div>
+                        <small>{discoveryResult.description || 'No description provided.'}</small>
                       </div>
-                      <p className="text-xs text-white/60 mt-1">{discoveryResult.description || 'No description provided.'}</p>
                     </div>
-                    <span className="text-xs font-mono px-2.5 py-1 rounded-lg bg-white/5 text-white/80 border border-white/5">
-                      {discoveryResult.endpoints_count} endpoints found
+                    <span className="mk-chip-mini mono">
+                      {discoveryResult.endpoints_count} endpoints
                     </span>
                   </div>
 
-                  {/* Endpoints Pills */}
                   {discoveryResult.endpoints.length > 0 && (
-                    <div>
-                      <label className="text-[11px] font-medium text-white/50 block mb-1.5">
-                        Detected Callable Operations:
-                      </label>
-                      <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-2 rounded-xl bg-black/40 border border-white/5">
-                        {discoveryResult.endpoints.slice(0, 15).map((ep, i) => (
-                          <span
-                            key={i}
-                            className="text-[10px] font-mono px-2 py-1 rounded-md bg-white/5 text-white/70 flex items-center gap-1 border border-white/5"
-                          >
-                            <span
-                              className={`font-bold ${
-                                ep.method === 'GET' ? 'text-emerald-400' : 'text-sky-400'
-                              }`}
-                            >
-                              {ep.method}
-                            </span>
+                    <div className="mk-endpoint-wrap">
+                      <span className="mk-mono-meta">Detected operations:</span>
+                      <div className="mk-endpoint-list">
+                        {discoveryResult.endpoints.slice(0, 15).map((ep, idx) => (
+                          <span key={idx} className="mk-endpoint-pill">
+                            <strong>{ep.method}</strong>
                             <span>{ep.path}</span>
                           </span>
                         ))}
                         {discoveryResult.endpoints.length > 15 && (
-                          <span className="text-[10px] text-white/40 self-center px-1">
+                          <span className="mk-mono-meta">
                             +{discoveryResult.endpoints.length - 15} more
                           </span>
                         )}
@@ -646,94 +720,95 @@ export function PluginsModal({ isOpen, onClose, onToolsUpdated }: Props) {
                     </div>
                   )}
 
-                  {/* Authentication Configuration */}
-                  <div className="pt-2 border-t border-white/5 space-y-3">
-                    <label className="text-xs font-medium text-white flex items-center gap-1.5">
-                      <Key className="w-3.5 h-3.5 text-amber-400" />
-                      Authentication Method
-                    </label>
+                  <div className="mk-auth-config">
+                    <div className="mk-list-title">
+                      <Key size={13} className="mk-accent-icon" aria-hidden="true" />
+                      <strong>Authentication method</strong>
+                    </div>
 
-                    <div className="flex gap-4">
-                      <label className="flex items-center gap-2 text-xs text-white/70 cursor-pointer">
+                    <div className="mk-radio-row">
+                      <label className="mk-radio-label">
                         <input
                           type="radio"
-                          name="authType"
+                          name="pluginAuthType"
                           value="none"
                           checked={authType === 'none'}
                           onChange={() => setAuthType('none')}
-                          className="accent-violet-500"
                         />
-                        None (Public API)
+                        <span>None (Public API)</span>
                       </label>
-                      <label className="flex items-center gap-2 text-xs text-white/70 cursor-pointer">
+                      <label className="mk-radio-label">
                         <input
                           type="radio"
-                          name="authType"
+                          name="pluginAuthType"
                           value="bearer"
                           checked={authType === 'bearer'}
                           onChange={() => setAuthType('bearer')}
-                          className="accent-violet-500"
                         />
-                        Bearer Token
+                        <span>Bearer Token</span>
                       </label>
-                      <label className="flex items-center gap-2 text-xs text-white/70 cursor-pointer">
+                      <label className="mk-radio-label">
                         <input
                           type="radio"
-                          name="authType"
+                          name="pluginAuthType"
                           value="api_key"
                           checked={authType === 'api_key'}
                           onChange={() => setAuthType('api_key')}
-                          className="accent-violet-500"
                         />
-                        API Key Header
+                        <span>API Key Header</span>
                       </label>
                     </div>
 
                     {authType !== 'none' && (
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1 animate-fade-in">
+                      <div className="mk-form-grid">
                         {authType === 'api_key' && (
-                          <div>
-                            <label className="text-[11px] text-white/50 block mb-1">Header Name</label>
+                          <label className="mk-field">
+                            <span>Header Name</span>
                             <input
                               type="text"
                               value={headerNameInput}
                               onChange={(e) => setHeaderNameInput(e.target.value)}
-                              placeholder="e.g. X-API-KEY or Authorization"
-                              className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-white text-xs"
+                              placeholder="X-API-KEY or Authorization"
                             />
-                          </div>
+                          </label>
                         )}
-                        <div className={authType === 'api_key' ? '' : 'col-span-2'}>
-                          <label className="text-[11px] text-white/50 block mb-1">Token or Secret Key</label>
-                          <div className="relative">
+                        <label className="mk-field">
+                          <span>Token or Secret Key</span>
+                          <div className="mk-secret-input">
                             <input
                               type={showToken ? 'text' : 'password'}
                               value={tokenInput}
                               onChange={(e) => setTokenInput(e.target.value)}
-                              placeholder="Enter API key or personal access token"
-                              className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-white text-xs pr-10"
+                              placeholder="Enter API key or access token"
                             />
-                            <button
-                              type="button"
-                              onClick={() => setShowToken(!showToken)}
-                              className="absolute right-3 top-2.5 text-white/40 hover:text-white"
+                            <Button
+                              onClick={() => setShowToken((prev) => !prev)}
+                              aria-label={showToken ? 'Hide token' : 'Show token'}
                             >
-                              {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                            </button>
+                              {showToken ? (
+                                <EyeOff size={14} aria-hidden="true" />
+                              ) : (
+                                <Eye size={14} aria-hidden="true" />
+                              )}
+                            </Button>
                           </div>
-                        </div>
+                        </label>
                       </div>
                     )}
                   </div>
 
-                  <div className="flex justify-end gap-2 pt-2">
+                  <div className="mk-card-footer-end">
                     <Button
-                      onClick={handleConnectDiscovered}
+                      className="is-good"
+                      onClick={() => void handleConnectDiscovered()}
                       disabled={connecting}
-                      className="flex items-center gap-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium rounded-xl transition-all shadow-lg shadow-emerald-900/20"
                     >
-                      {connecting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Zap className="w-4 h-4" />}
-                      Connect & Activate AI Tools
+                      {connecting ? (
+                        <Loader2 size={14} className="mk-spin" aria-hidden="true" />
+                      ) : (
+                        <Zap size={14} aria-hidden="true" />
+                      )}
+                      <span>Connect &amp; Activate Tools</span>
                     </Button>
                   </div>
                 </div>
@@ -741,460 +816,385 @@ export function PluginsModal({ isOpen, onClose, onToolsUpdated }: Props) {
             </div>
           )}
 
-          {/* TAB 2: INSTALLED PLUGINS */}
           {activeTab === 'installed' && (
-            <div className="space-y-4">
+            <div className="mk-plugin-stack">
               {installed.length === 0 ? (
-                <div className="text-center py-12 border border-dashed border-white/10 rounded-2xl space-y-3">
-                  <div className="w-12 h-12 rounded-full bg-white/5 flex items-center justify-center mx-auto text-white/40">
-                    <Wrench className="w-6 h-6" />
-                  </div>
-                  <h4 className="text-sm font-medium text-white">No custom plugins installed yet</h4>
-                  <p className="text-xs text-white/40 max-w-sm mx-auto">
-                    Connect any website API from the first tab or install free pre-configured tools from the Marketplace!
-                  </p>
-                  <Button
-                    onClick={() => setActiveTab('marketplace')}
-                    className="text-xs px-4 py-2 bg-violet-600 text-white rounded-xl"
-                  >
-                    Browse Marketplace
-                  </Button>
-                </div>
+                <EmptyState
+                  text="No custom extensions installed yet. Connect an OpenAPI URL or browse the Marketplace."
+                  action={
+                    <Button className="is-primary" onClick={() => setActiveTab('marketplace')}>
+                      <span>Browse Marketplace</span>
+                    </Button>
+                  }
+                />
               ) : (
-                <div className="grid grid-cols-1 gap-3">
-                  {installed.map((plugin) => (
-                    <div
-                      key={plugin.id}
-                      className="p-4 rounded-2xl bg-white/[0.02] border border-white/5 hover:border-white/10 transition-colors space-y-3"
-                    >
-                      <div className="flex items-start justify-between">
-                        <div className="flex items-start gap-3">
-                          <PluginLogo
-                            icon={plugin.icon}
-                            homepage={plugin.homepage}
-                            baseUrl={plugin.base_url}
-                            name={plugin.name}
-                            className="w-10 h-10 mt-0.5"
-                          />
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <h4 className="text-sm font-semibold text-white">{plugin.name}</h4>
-                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/5 text-white/60 font-mono">
-                                {plugin.kind}
+                installed.map((plugin) => {
+                  const pluginHeaderName =
+                    (plugin as PluginItem & { header_name?: string }).header_name ||
+                    customHeaders[plugin.id] ||
+                    '';
+                  return (
+                  <div className="mk-plugin-card" key={plugin.id}>
+                    <div className="mk-plugin-row-head">
+                      <div className="mk-plugin-identity">
+                        <PluginLogo
+                          id={plugin.id}
+                          kind={plugin.kind}
+                          icon={plugin.icon}
+                          homepage={plugin.homepage}
+                          baseUrl={plugin.base_url}
+                          name={plugin.name}
+                        />
+                        <div className="mk-list-copy">
+                          <div className="mk-list-title">
+                            <strong>{plugin.name}</strong>
+                            <span className="mk-chip-mini mono">{plugin.kind}</span>
+                            {!plugin.trusted && (
+                              <span className="mk-chip-status warn">Pending Approval</span>
+                            )}
+                            {plugin.auth_type !== 'none' && (
+                              <span
+                                className={`mk-chip-status ${plugin.auth_configured ? 'good' : 'warn'}`}
+                              >
+                                {plugin.auth_configured ? 'Key Configured' : 'Needs Key'}
                               </span>
-                              {plugin.auth_type !== 'none' && (
-                                <span
-                                  className={`text-[10px] px-2 py-0.5 rounded-full font-mono ${
-                                    plugin.auth_configured
-                                      ? 'bg-emerald-500/10 text-emerald-300'
-                                      : 'bg-amber-500/10 text-amber-300'
-                                  }`}
-                                >
-                                  {plugin.auth_configured ? 'Key Configured' : 'Needs Key'}
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-xs text-white/50 mt-1">{plugin.description || 'No description'}</p>
-                            <div className="flex items-center gap-3 mt-2 text-[11px] text-white/40">
-                              <span>Tools: <b className="text-white/80">{plugin.tools_count}</b> active</span>
-                              {plugin.base_url && <span>Host: {plugin.base_url}</span>}
-                            </div>
+                            )}
                           </div>
-                        </div>
-
-                        <div className="flex items-center gap-3">
-                          <Toggle
-                            checked={plugin.enabled}
-                            onChange={() => handleToggle(plugin)}
-                            label={plugin.enabled ? 'Enabled' : 'Disabled'}
-                          />
-                          <button
-                            onClick={() => {
-                              setConfiguringPluginId(configuringPluginId === plugin.id ? null : plugin.id);
-                              setEditToken('');
-                            }}
-                            className="p-2 text-white/50 hover:text-white rounded-lg hover:bg-white/5 transition-colors"
-                            title="Configure Credentials"
-                          >
-                            <Key className="w-4 h-4" />
-                          </button>
-                          <button
-                            onClick={() => handleUninstall(plugin.id)}
-                            className="p-2 text-red-400/60 hover:text-red-400 rounded-lg hover:bg-red-500/10 transition-colors"
-                            title="Uninstall Plugin"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          <small>{plugin.description || 'No description provided.'}</small>
+                          <div className="mk-mono-meta">
+                            {plugin.tools_count} tools active
+                            {plugin.base_url ? ` · ${plugin.base_url}` : ''}
+                            {pluginHeaderName ? ` · Header: ${pluginHeaderName}` : ''}
+                          </div>
                         </div>
                       </div>
 
-                      {/* Expandable Key Configuration Drawer */}
-                      {configuringPluginId === plugin.id && (
-                        <div className="pt-3 border-t border-white/5 grid grid-cols-1 md:grid-cols-3 gap-2 animate-fade-in">
-                          <div className="md:col-span-2">
-                            <input
-                              type="password"
-                              placeholder="New API Key or Token"
-                              value={editToken}
-                              onChange={(e) => setEditToken(e.target.value)}
-                              className="w-full px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-white text-xs"
-                            />
+                      <div className="mk-list-actions">
+                        <Toggle
+                          checked={plugin.enabled}
+                          onChange={() => void handleToggle(plugin)}
+                          label={`Enable ${plugin.name}`}
+                        />
+                        <Button
+                          onClick={() => {
+                            const nextId = configuringPluginId === plugin.id ? null : plugin.id;
+                            setConfiguringPluginId(nextId);
+                            setEditToken('');
+                            setEditHeaderName(nextId ? pluginHeaderName : '');
+                          }}
+                          title="Configure credentials"
+                          aria-label={`Configure credentials for ${plugin.name}`}
+                        >
+                          <Key size={14} aria-hidden="true" />
+                        </Button>
+                        {confirmUninstallId === plugin.id ? (
+                          <div className="mk-inline-confirm">
+                            <Button
+                              className="is-danger"
+                              onClick={() => void handleUninstall(plugin.id)}
+                            >
+                              <span>Remove</span>
+                            </Button>
+                            <Button onClick={() => setConfirmUninstallId(null)}>Cancel</Button>
                           </div>
+                        ) : (
                           <Button
-                            onClick={() => handleSaveKey(plugin.id)}
-                            disabled={savingKey || !editToken.trim()}
-                            className="flex items-center justify-center gap-1.5 px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white text-xs rounded-xl"
+                            className="is-danger"
+                            onClick={() => setConfirmUninstallId(plugin.id)}
+                            title="Uninstall plugin"
+                            aria-label={`Uninstall ${plugin.name}`}
                           >
-                            {savingKey ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                            Save Key
+                            <Trash2 size={14} aria-hidden="true" />
                           </Button>
-                        </div>
-                      )}
+                        )}
+                      </div>
                     </div>
-                  ))}
-                </div>
+
+                    {configuringPluginId === plugin.id && (
+                      <div className="mk-inline-form">
+                        {(plugin.auth_type === 'api_key' || Boolean(pluginHeaderName)) && (
+                          <input
+                            type="text"
+                            placeholder="Header Name (e.g. X-API-Key)"
+                            aria-label={`Auth header name for ${plugin.name}`}
+                            value={editHeaderName}
+                            onChange={(e) => setEditHeaderName(e.target.value)}
+                          />
+                        )}
+                        <input
+                          type="password"
+                          placeholder="New API Key or Token"
+                          aria-label={`New API key for ${plugin.name}`}
+                          value={editToken}
+                          onChange={(e) => setEditToken(e.target.value)}
+                        />
+                        <Button
+                          className="is-primary"
+                          onClick={() => void handleSaveKey(plugin.id)}
+                          disabled={
+                            savingKey ||
+                            (!editToken.trim() && !(plugin.auth_configured && editHeaderName.trim()))
+                          }
+                        >
+                          {savingKey ? (
+                            <Loader2 size={13} className="mk-spin" aria-hidden="true" />
+                          ) : (
+                            <Check size={13} aria-hidden="true" />
+                          )}
+                          <span>Save Key</span>
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                  );
+                })
               )}
             </div>
           )}
 
-          {/* TAB 3: 1-CLICK MARKETPLACE */}
           {activeTab === 'marketplace' && (
             <ErrorBoundary name="Marketplace Tab">
-              <div className="space-y-4">
-                {/* Marketplace Registry Source Selector (IDE-Style) */}
-              <div className="p-3.5 rounded-2xl bg-gradient-to-r from-violet-500/[0.06] via-purple-500/[0.03] to-transparent border border-violet-500/15 space-y-2.5">
-                <div className="flex items-center justify-between flex-wrap gap-2">
-                  <div className="flex items-center gap-2">
-                    <Store className="w-4 h-4 text-amber-400" />
-                    <span className="text-xs font-semibold text-white">Marketplace Registry Source:</span>
-                    <span className="text-[11px] px-2 py-0.5 rounded-full font-mono bg-white/5 text-violet-300 border border-white/10 truncate max-w-[260px]">
-                      {registryUrl ? registryUrl : 'Official Curated Feed'}
-                    </span>
+              <div className="mk-plugin-stack">
+                <div className="mk-plugin-card">
+                  <div className="mk-plugin-row-head">
+                    <div className="mk-list-title">
+                      <Store size={15} className="mk-accent-icon" aria-hidden="true" />
+                      <strong>Marketplace source</strong>
+                      <span className="mk-chip-mini mono">
+                        {registryUrl || 'Official Curated Feed'}
+                      </span>
+                    </div>
+                    <div className="mk-list-actions">
+                      <Button
+                        className={!registryUrl ? 'is-primary' : ''}
+                        onClick={() => void handleApplyRegistry('')}
+                      >
+                        Official Store
+                      </Button>
+                      <Button
+                        className={registryUrl || showCustomRegistry ? 'is-active' : ''}
+                        onClick={() => setShowCustomRegistry(true)}
+                      >
+                        Custom URL
+                      </Button>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={() => handleApplyRegistry('')}
-                      className={`text-[11px] px-2.5 py-1 rounded-lg transition-colors ${
-                        !registryUrl
-                          ? 'bg-violet-600 text-white font-medium shadow-sm'
-                          : 'bg-white/5 text-white/60 hover:text-white'
-                      }`}
-                      title="Use official curated tools"
-                    >
-                      Official Store
-                    </button>
-                    <button
-                      onClick={() => {
-                        setShowCustomRegistry(true);
-                      }}
-                      className={`text-[11px] px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 ${
-                        registryUrl || showCustomRegistry
-                          ? 'bg-violet-600 text-white font-medium shadow-sm'
-                          : 'bg-white/5 text-white/60 hover:text-white'
-                      }`}
-                      title="Connect custom registry URL or feed"
-                    >
-                      <span>Custom Registry URL</span>
-                    </button>
-                  </div>
-                </div>
 
-                {/* Custom Registry URL Input Drawer */}
-                {(showCustomRegistry || registryUrl) && (
-                  <div className="space-y-2 pt-1 animate-fade-in">
-                    <div className="flex items-center gap-2">
-                      <div className="relative flex-1">
+                  {(showCustomRegistry || registryUrl) && (
+                    <div className="mk-plugin-stack-sm">
+                      <div className="mk-inline-form">
                         <input
                           type="text"
-                          placeholder="Enter registry URL (e.g. https://registry.modelcontextprotocol.io/v0/servers)"
+                          placeholder="https://registry.modelcontextprotocol.io/v0/servers"
                           value={registryInput}
                           onChange={(e) => setRegistryInput(e.target.value)}
-                          onKeyDown={(e) => e.key === 'Enter' && handleApplyRegistry(registryInput)}
-                          className="w-full px-3 py-1.5 rounded-xl bg-black/50 border border-white/10 text-white placeholder-white/30 text-xs focus:outline-none focus:border-violet-500 font-mono transition-colors"
+                          onKeyDown={(e) =>
+                            e.key === 'Enter' && void handleApplyRegistry(registryInput)
+                          }
+                          aria-label="Custom marketplace registry URL"
                         />
-                      </div>
-                      <Button
-                        onClick={() => handleApplyRegistry(registryInput)}
-                        disabled={loading || !registryInput.trim()}
-                        className="text-xs px-3.5 py-1.5 bg-violet-600 hover:bg-violet-500 text-white rounded-xl shrink-0 font-medium"
-                      >
-                        {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Connect & Load'}
-                      </Button>
-                      {registryUrl && (
-                        <button
-                          onClick={() => {
-                            setShowCustomRegistry(false);
-                            handleApplyRegistry('');
-                          }}
-                          className="text-[11px] px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-white/60 hover:text-white transition-colors shrink-0"
+                        <Button
+                          className="is-primary"
+                          onClick={() => void handleApplyRegistry(registryInput)}
+                          disabled={loading || !registryInput.trim()}
                         >
-                          Reset
+                          {loading ? (
+                            <Loader2 size={13} className="mk-spin" aria-hidden="true" />
+                          ) : (
+                            <span>Connect</span>
+                          )}
+                        </Button>
+                        {registryUrl && (
+                          <Button
+                            onClick={() => {
+                              setShowCustomRegistry(false);
+                              void handleApplyRegistry('');
+                            }}
+                          >
+                            Reset
+                          </Button>
+                        )}
+                      </div>
+
+                      <div className="mk-preset-links">
+                        <span className="mk-mono-meta">Preset:</span>
+                        <button
+                          type="button"
+                          className="mk-link-btn"
+                          onClick={() => {
+                            const url = 'https://registry.modelcontextprotocol.io/v0/servers';
+                            setRegistryInput(url);
+                            void handleApplyRegistry(url);
+                          }}
+                        >
+                          Official MCP Global Registry
                         </button>
-                      )}
+                      </div>
                     </div>
-
-                    {/* Popular Online Registry Preset */}
-                    <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
-                      <span className="text-white/40">Presets:</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const url = 'https://registry.modelcontextprotocol.io/v0/servers';
-                          setRegistryInput(url);
-                          handleApplyRegistry(url);
-                        }}
-                        className="px-2 py-0.5 rounded-md bg-white/5 hover:bg-violet-500/20 text-sky-300 hover:text-white border border-white/5 transition-colors font-mono"
-                        title="Official Global Model Context Protocol Registry"
-                      >
-                        🌐 Official MCP Global Registry
-                      </button>
-                    </div>
-
-                    {/* External Marketplaces Links */}
-                    <div className="flex items-center gap-2 pt-1 border-t border-white/5 text-[11px] text-white/40 flex-wrap">
-                      <span>Explore Public Hubs:</span>
-                      <a
-                        href="https://smithery.ai"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-violet-400 hover:text-violet-300 hover:underline flex items-center gap-0.5"
-                      >
-                        Smithery.ai <ExternalLink className="w-2.5 h-2.5" />
-                      </a>
-                      <span>•</span>
-                      <a
-                        href="https://glama.ai/mcp/servers"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-violet-400 hover:text-violet-300 hover:underline flex items-center gap-0.5"
-                      >
-                        Glama.ai <ExternalLink className="w-2.5 h-2.5" />
-                      </a>
-                      <span>•</span>
-                      <a
-                        href="https://github.com/modelcontextprotocol/servers"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-violet-400 hover:text-violet-300 hover:underline flex items-center gap-0.5"
-                      >
-                        Anthropic MCP <ExternalLink className="w-2.5 h-2.5" />
-                      </a>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Marketplace Search & Action Header */}
-              <div className="flex items-center justify-between gap-3 p-3 rounded-2xl bg-white/[0.02] border border-white/5">
-                <div className="relative flex-1">
-                  <Search className="w-3.5 h-3.5 absolute left-3 top-2.5 text-white/40" />
-                  <input
-                    type="text"
-                    placeholder="Search tools by name, category, or keyword..."
-                    value={marketSearch}
-                    onChange={(e) => setMarketSearch(e.target.value)}
-                    className="w-full pl-9 pr-3 py-1.5 rounded-xl bg-black/40 border border-white/10 text-white placeholder-white/30 text-xs focus:outline-none focus:border-violet-500 transition-colors"
-                  />
-                  {marketSearch && (
-                    <button
-                      onClick={() => setMarketSearch('')}
-                      className="absolute right-2.5 top-2 text-white/40 hover:text-white"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
                   )}
                 </div>
-                <button
-                  onClick={() => loadData()}
-                  disabled={loading}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-white/70 hover:text-white text-xs border border-white/10 transition-colors shrink-0"
-                  title="Refresh marketplace catalog from server"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-violet-400' : ''}`} />
-                  <span>Refresh</span>
-                </button>
-              </div>
 
-              {/* Loading State */}
-              {loading && catalog.length === 0 ? (
-                <div className="flex flex-col items-center justify-center py-16 space-y-3">
-                  <Loader2 className="w-8 h-8 text-violet-400 animate-spin" />
-                  <p className="text-xs text-white/50">Loading curated marketplace tools...</p>
+                <div className="mk-workspace-toolbar">
+                  <Search size={14} className="mk-muted-icon shrink-0" aria-hidden="true" />
+                  <input
+                    type="text"
+                    placeholder="Search marketplace extensions..."
+                    value={marketSearch}
+                    onChange={(e) => setMarketSearch(e.target.value)}
+                    aria-label="Search marketplace"
+                  />
+                  {marketSearch && (
+                    <Button
+                      onClick={() => setMarketSearch('')}
+                      aria-label="Clear marketplace search"
+                    >
+                      <X size={13} aria-hidden="true" />
+                    </Button>
+                  )}
+                  <Button onClick={() => void loadData()} disabled={loading}>
+                    <RefreshCw
+                      size={13}
+                      className={loading ? 'mk-spin' : ''}
+                      aria-hidden="true"
+                    />
+                    <span>Refresh</span>
+                  </Button>
                 </div>
-              ) : null}
 
-              {/* Filtered Grid or Empty State */}
-              {(() => {
-                const filtered = catalog.filter((item) => {
-                  if (!item) return false;
-                  const q = marketSearch.trim().toLowerCase();
-                  if (!q) return true;
-                  const name = typeof item.name === 'string' ? item.name : String(item.name || '');
-                  const category = typeof item.category === 'string' ? item.category : String(item.category || '');
-                  const desc = typeof item.description === 'string' ? item.description : String(item.description || '');
-                  return (
-                    name.toLowerCase().includes(q) ||
-                    category.toLowerCase().includes(q) ||
-                    desc.toLowerCase().includes(q)
-                  );
-                });
-
-                if (filtered.length === 0) {
-                  return (
-                    <div className="text-center py-12 border border-dashed border-white/10 rounded-2xl space-y-3">
-                      <div className="w-12 h-12 rounded-full bg-white/5 flex items-center justify-center mx-auto text-white/40">
-                        <Store className="w-6 h-6" />
-                      </div>
-                      <h4 className="text-sm font-medium text-white">
-                        {catalog.length === 0 ? 'No marketplace extensions found' : 'No tools match your search'}
-                      </h4>
-                      <p className="text-xs text-white/40 max-w-sm mx-auto">
-                        {catalog.length === 0
-                          ? 'Could not connect to the catalog API. Click below to retry.'
-                          : `No tools found matching "${marketSearch}". Try searching something else.`}
-                      </p>
-                      {catalog.length === 0 ? (
-                        <Button
-                          onClick={() => loadData()}
-                          className="flex items-center gap-1.5 mx-auto text-xs px-4 py-2 bg-violet-600 text-white rounded-xl"
-                        >
-                          <RefreshCw className="w-3.5 h-3.5" />
-                          Retry Loading
-                        </Button>
-                      ) : (
-                        <Button
-                          onClick={() => setMarketSearch('')}
-                          className="text-xs px-4 py-2 bg-white/10 text-white rounded-xl"
-                        >
-                          Clear Search Filter
-                        </Button>
-                      )}
-                    </div>
-                  );
-                }
-
-                return (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {filtered.map((item, idx) => {
-                      const itemName = typeof item.name === 'string' ? item.name : String(item.name || 'Extension');
-                      const itemCategory = typeof item.category === 'string' ? item.category : 'Community';
-                      const itemDesc = typeof item.description === 'string' ? item.description : String(item.description || '');
-                      const linkUrl = getDisplayUrl(item.homepage || item.base_url);
+                {loading && catalog.length === 0 ? (
+                  <EmptyState text="Loading curated marketplace extensions..." />
+                ) : filteredCatalog.length === 0 ? (
+                  <EmptyState
+                    text={
+                      catalog.length === 0
+                        ? 'No marketplace extensions available.'
+                        : `No tools match "${marketSearch}".`
+                    }
+                    action={
+                      <Button
+                        onClick={() =>
+                          catalog.length === 0 ? void loadData() : setMarketSearch('')
+                        }
+                      >
+                        <span>{catalog.length === 0 ? 'Retry' : 'Clear search'}</span>
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <div className="mk-catalog-grid">
+                    {filteredCatalog.map((item, idx) => {
+                      const itemName = String(item.name || 'Extension');
+                      const itemCategory = String(item.category || 'Community');
+                      const itemDesc = String(item.description || '');
+                      const safeHref = safeExternalUrl(getDisplayUrl(item.homepage || item.base_url));
                       const isInstalled = installed.some(
-                        (p) => (item.id && p.id === item.id) || (itemName && p.name === itemName)
+                        (p) => (item.id && p.id === item.id) || (itemName && p.name === itemName),
                       );
                       const uniqueKey = item.id || `${itemName}-${idx}`;
 
                       return (
-                        <div
-                          key={uniqueKey}
-                          className="p-4 rounded-2xl bg-white/[0.02] border border-white/5 hover:border-white/10 transition-all flex flex-col justify-between space-y-3"
-                        >
-                          <div>
-                            <div className="flex items-center justify-between">
-                              <PluginLogo
-                                icon={item.icon}
-                                homepage={item.homepage}
-                                baseUrl={item.base_url}
-                                name={itemName}
-                              />
-                              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/5 text-white/50 border border-white/5">
-                                {itemCategory}
-                              </span>
-                            </div>
-                            <h4 className="text-sm font-semibold text-white mt-2">{itemName}</h4>
-                            <p className="text-xs text-white/50 mt-1 line-clamp-2">{itemDesc}</p>
-                            {linkUrl && (
-                              <div className="flex items-center gap-2 mt-2 pt-1">
-                                <a
-                                  href={linkUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 text-[11px] text-violet-400 hover:text-violet-300 hover:underline font-mono"
-                                  title="Open documentation / homepage"
-                                >
-                                  <span>{linkUrl.replace(/^https?:\/\//, '')}</span>
-                                  <ExternalLink className="w-3 h-3 shrink-0" />
-                                </a>
-                              </div>
-                            )}
+                        <article className="mk-catalog-card" key={uniqueKey}>
+                          <div className="mk-plugin-row-head">
+                            <PluginLogo
+                              id={item.id || itemName}
+                              kind={item.kind}
+                              category={itemCategory}
+                              icon={item.icon}
+                              homepage={item.homepage}
+                              baseUrl={item.base_url}
+                              name={itemName}
+                            />
+                            <span className="mk-chip-mini">{itemCategory}</span>
                           </div>
-
-                          <div className="pt-2 border-t border-white/5 flex items-center justify-between">
-                            <span className="text-[11px] text-white/40">
-                              {item.auth_type === 'none' ? 'Free • No Key' : 'Requires API Key'}
+                          <h4>{itemName}</h4>
+                          <p className="mk-muted-copy">{itemDesc}</p>
+                          {safeHref && (
+                            <a
+                              href={safeHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="mk-catalog-link"
+                            >
+                              <span>{safeHref.replace(/^https?:\/\//, '')}</span>
+                              <ExternalLink size={11} aria-hidden="true" />
+                            </a>
+                          )}
+                          <footer className="mk-catalog-foot">
+                            <span className="mk-mono-meta">
+                              {item.auth_type === 'none' ? 'No API key' : 'Requires key'}
                             </span>
                             {isInstalled ? (
-                              <span className="flex items-center gap-1 text-xs text-emerald-400 font-medium px-3 py-1.5 rounded-lg bg-emerald-500/10">
-                                <Check className="w-3.5 h-3.5" /> Installed
+                              <span className="mk-chip-status good">
+                                <Check size={12} aria-hidden="true" />
+                                <span>Installed</span>
                               </span>
                             ) : (
                               <Button
-                                onClick={() => handleInstallCatalog(item)}
+                                className="is-primary"
+                                onClick={() => void handleInstallCatalog(item)}
                                 disabled={installingCatalogId === item.id}
-                                className="flex items-center gap-1 text-xs px-3.5 py-1.5 bg-violet-600 hover:bg-violet-500 text-white rounded-lg transition-colors font-medium"
                               >
                                 {installingCatalogId === item.id ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  <Loader2 size={13} className="mk-spin" aria-hidden="true" />
                                 ) : (
-                                  <Plus className="w-3.5 h-3.5" />
+                                  <Plus size={13} aria-hidden="true" />
                                 )}
-                                Install
+                                <span>Install</span>
                               </Button>
                             )}
-                          </div>
-                        </div>
+                          </footer>
+                        </article>
                       );
                     })}
                   </div>
-                );
-              })()}
-            </div>
-          </ErrorBoundary>
-        )}
+                )}
+              </div>
+            </ErrorBoundary>
+          )}
 
-          {/* TAB 4: IMPORT CLAUDE MCP */}
           {activeTab === 'claude' && (
-            <div className="space-y-4">
-              <div className="p-4 rounded-2xl bg-white/[0.02] border border-white/5 space-y-2">
-                <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                  <Terminal className="w-4 h-4 text-sky-400" />
-                  Import Claude Desktop Configuration
-                </h3>
-                <p className="text-xs text-white/50">
-                  If you already use Claude Desktop, paste the contents of your <code className="text-sky-300">claude_desktop_config.json</code> below. Makima will automatically convert all declared MCP servers (e.g. SQLite, GitHub, Filesystem) into native Makima tools!
+            <div className="mk-plugin-stack">
+              <div className="mk-plugin-card">
+                <h3>Import Claude Desktop Configuration</h3>
+                <p className="mk-muted-copy">
+                  Paste your <code>claude_desktop_config.json</code> payload below. Imported MCP
+                  servers are staged safely until you enable and approve them in the Installed tab.
                 </p>
               </div>
 
-              <div>
+              <label className="mk-field mk-field-full">
+                <span>MCP JSON configuration</span>
                 <textarea
-                  rows={10}
+                  rows={11}
+                  className="mk-code-textarea"
                   value={claudeJsonInput}
                   onChange={(e) => setClaudeJsonInput(e.target.value)}
-                  className="w-full font-mono text-xs p-4 rounded-2xl bg-black/50 border border-white/10 text-emerald-400 focus:outline-none focus:border-violet-500 transition-colors"
                 />
-              </div>
+              </label>
 
-              <div className="flex justify-end">
+              <div className="mk-card-footer-end">
                 <Button
-                  onClick={handleImportClaude}
+                  className="is-primary"
+                  onClick={() => void handleImportClaude()}
                   disabled={importingClaude || !claudeJsonInput.trim()}
-                  className="flex items-center gap-2 px-5 py-2.5 bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium rounded-xl transition-all"
                 >
-                  {importingClaude ? <Loader2 className="w-4 h-4 animate-spin" /> : <Layers className="w-4 h-4" />}
-                  Import All MCP Servers
+                  {importingClaude ? (
+                    <Loader2 size={14} className="mk-spin" aria-hidden="true" />
+                  ) : (
+                    <Layers size={14} aria-hidden="true" />
+                  )}
+                  <span>Import MCP Servers</span>
                 </Button>
               </div>
             </div>
           )}
         </div>
 
-        {/* Footer */}
-        <div className="px-6 py-3 border-t border-white/10 bg-white/[0.01] flex items-center justify-between text-xs text-white/40">
-          <span>Zero-Leak Guarantee: Credentials remain server-side in ~/.makima/plugins/.secrets.json</span>
-          <Button onClick={onClose} className="px-4 py-1.5 bg-white/5 hover:bg-white/10 text-white rounded-lg">
-            Done
-          </Button>
+        <div className="mk-modal-foot">
+          <span className="mk-mono-meta">
+            Credentials stay local on backend (~/.makima/plugins/.secrets.json).
+          </span>
+          <Button onClick={onClose}>Done</Button>
         </div>
       </div>
     </div>

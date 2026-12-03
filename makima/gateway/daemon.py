@@ -10,7 +10,7 @@ import asyncio
 import inspect
 import logging
 import signal
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Set
 
 from makima.config import MakimaSettings, get_settings
 from makima.gateway.scheduler import GatewayScheduler
@@ -39,15 +39,28 @@ class GatewayDaemon:
         self.settings = settings or get_settings()
         self.security = security_manager or GatewaySecurityManager()
         sched_db = (self.settings.state_dir_path / "scheduler.db") if hasattr(self.settings, "state_dir_path") else None
-        self.scheduler = scheduler or GatewayScheduler(db_path=sched_db)
+        sched_tz = getattr(getattr(self.settings, "app", None), "timezone", "local") or "local"
+        self.scheduler = scheduler or GatewayScheduler(timezone_str=sched_tz, db_path=sched_db)
         self.engine = engine
 
         self._adapters: Dict[str, Any] = {}
         self._adapter_tasks: Dict[str, asyncio.Task] = {}
+        self._background_tasks: Set[asyncio.Task] = set()
         self._is_running = False
         self._shutdown_event = asyncio.Event()
         self._signal_handlers_registered = False
         self._sentinel_event_daemon: Optional[Any] = None
+
+    def create_background_task(self, coro: Any, name: Optional[str] = None) -> asyncio.Task:
+        """
+        Creates and tracks a background task with strong references in self._background_tasks,
+        preventing premature GC cancellation by the Python event loop. Automatically removes
+        reference on task completion.
+        """
+        task = asyncio.create_task(coro, name=name) if name else asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
 
     @property
     def is_running(self) -> bool:
@@ -100,6 +113,22 @@ class GatewayDaemon:
         except (ValueError, AttributeError) as e:
             logger.debug(f"Could not register signal handlers (e.g. non-main thread): {e}")
 
+    async def _analyze_sentinel_habits(self) -> Dict[str, Any]:
+        """Analyze desktop observations and pass confirmed habits through memory consolidation."""
+        from makima.sentinel.habit_engine import run_habit_analysis
+
+        result = await run_habit_analysis()
+        if self.engine is None or getattr(self.engine, "sleep_consolidator", None) is None:
+            return result
+        try:
+            habits_path = self.settings.data_dir_path / "HABITS.json"
+            if habits_path.exists():
+                raw = await asyncio.to_thread(habits_path.read_text, encoding="utf-8")
+                await self.engine.sleep_consolidator.consolidate_sentinel_summary(raw)
+        except Exception:
+            logger.exception("Sentinel habits could not be consolidated into memory")
+        return result
+
     async def start(self) -> None:
         """
         Starts the gateway daemon, scheduler, and all registered adapters.
@@ -118,7 +147,6 @@ class GatewayDaemon:
         # 1a. Register Sentinel background jobs (observer, habit engine, proactive daemon)
         try:
             from makima.sentinel.observer import take_snapshot
-            from makima.sentinel.habit_engine import run_habit_analysis
             from makima.sentinel.proactive_daemon import evaluate_and_act
 
             self.scheduler.schedule_cron(
@@ -129,7 +157,7 @@ class GatewayDaemon:
             self.scheduler.schedule_cron(
                 job_id="habit_engine_daily",
                 cron_expr="0 3 * * *",   # 3:00 AM daily
-                callback=run_habit_analysis,
+                callback=self._analyze_sentinel_habits,
             )
             self.scheduler.schedule_cron(
                 job_id="proactive_daemon",
@@ -139,6 +167,17 @@ class GatewayDaemon:
             logger.info("Sentinel jobs registered: observer (60s), habit_engine (3am), proactive_daemon (5min)")
         except Exception as _sentinel_err:
             logger.warning("Sentinel jobs could not be registered: %s", _sentinel_err)
+
+        if self.engine is not None and getattr(self.engine, "sleep_consolidator", None) is not None:
+            try:
+                sweep_minutes = max(1, int(self.settings.memory.consolidation_sweep_minutes))
+                self.scheduler.schedule_cron(
+                    job_id="memory_idle_consolidation_sweep",
+                    cron_expr=f"*/{sweep_minutes} * * * *",
+                    callback=self.engine.sleep_consolidator.sweep_idle_sessions,
+                )
+            except Exception:
+                logger.exception("Could not register idle memory consolidation sweep")
 
         # 1b. Start Sentinel Event-Driven Daemon ("The Listening Devil")
         try:
@@ -176,7 +215,7 @@ class GatewayDaemon:
         """
         Gracefully stops all registered adapters, stops scheduler, and releases resources.
         """
-        if not self._is_running:
+        if not self._is_running and not self._background_tasks and not self._adapter_tasks:
             return
 
         logger.info("Stopping Makima Gateway Daemon...")
@@ -207,6 +246,12 @@ class GatewayDaemon:
         except Exception as e:
             logger.warning(f"Error during scheduler shutdown: {e}")
 
+        if self.engine is not None and hasattr(self.engine, "stop_memory_consolidation"):
+            try:
+                await self.engine.stop_memory_consolidation()
+            except Exception:
+                logger.exception("Error stopping memory consolidation workers")
+
         # 3. Stop Sentinel event daemon
         if self._sentinel_event_daemon is not None:
             try:
@@ -214,6 +259,14 @@ class GatewayDaemon:
             except Exception as e:
                 logger.warning(f"Error stopping Sentinel event daemon: {e}")
             self._sentinel_event_daemon = None
+
+        # 4. Drain any remaining background tasks
+        if self._background_tasks:
+            for task in list(self._background_tasks):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*list(self._background_tasks), return_exceptions=True)
+            self._background_tasks.clear()
 
         self._is_running = False
         self._shutdown_event.set()

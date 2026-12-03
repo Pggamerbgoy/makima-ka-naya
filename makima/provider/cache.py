@@ -217,6 +217,7 @@ def format_cached_messages(
     messages: List[Message],
     system_prompt: Optional[str] = None,
     strategy: CacheStrategy = CacheStrategy.AUTOMATIC_PREFIX,
+    include_reasoning: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Formats canonical Message models into OpenAI-compatible chat messages with prompt cache alignment.
@@ -257,6 +258,13 @@ def format_cached_messages(
             "role": msg.role,
             "content": msg.content or "",
         }
+
+        if (
+            include_reasoning
+            and msg.role == "assistant"
+            and getattr(msg, "reasoning_content", None)
+        ):
+            entry["reasoning_content"] = msg.reasoning_content
 
         if msg.tool_calls:
             entry["tool_calls"] = [
@@ -497,11 +505,13 @@ class UnifiedPromptCacheManager:
         messages: List[Message],
         system_prompt: Optional[str] = None,
         strategy: CacheStrategy = CacheStrategy.AUTOMATIC_PREFIX,
+        include_reasoning: bool = False,
     ) -> List[Dict[str, Any]]:
         return format_cached_messages(
             messages=messages,
             system_prompt=system_prompt,
             strategy=strategy,
+            include_reasoning=include_reasoning,
         )
 
     def format_tools(

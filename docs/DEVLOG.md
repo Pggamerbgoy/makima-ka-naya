@@ -2,6 +2,64 @@
 
 > **Purpose**: Formal engineering record of major architectural decisions, evaluated tradeoffs, rejected alternatives, and resolved platform-specific edge cases throughout the development of Makima v2.
 
+## 2026-11-22
+
+### Entry 25: Compound-Task Composition Architecture, Multi-Intent Selection, Staged Retry & Workspace Alignment
+- **Context**: Live testing of compound multi-step tasks (`zip_sha256`, `csv_excel`, `hinglish_chain`) revealed that Makima refused or fabricated outputs when no single 1:1 tool existed, dropped core execution/document tools from Turn-1's narrow shortlist, wasted turns on non-retryable `[TOOL_NOT_AVAILABLE]` errors even when schemas were staged for the next turn, hit `400 Function call is missing a thought_signature` when cascading mid-run from OpenRouter to Gemini, and suffered a terminal/filesystem workspace split-brain when `set_workspace_dir()` overrode `safe_io` without overriding `terminal/runner.py`.
+- **Decisions & Tradeoffs**:
+  1. **Hybrid Semantic Selection (`settings.yaml`: `16/20/20/32`, `per_intent_candidates: 5`, `llm_intent_decomposition: false`) over Full Unfiltered Catalog**:
+     - *Measured*: All 65 primary schemas + system prompt totaled `22,574` tokens (`19,285` + `4,577` = `23,862` tokens post-enrichment), exceeding Groq's `8k` TPM tier, consuming `~69%` of Ollama `32k` context, and adding Turn-0 `fast_chat` API hops (`0.5-3s` + 2x daily quota burn) under `llm_intent_decomposition: true`.
+     - *Decision*: Keep semantic filtering enabled with `max_candidates=32` (preserving `test_tool_selection.py` 48-schema checks), disable the extra Turn-0 LLM decomposition hop in `settings.yaml`, remove hardcoded Hinglish verb regexes from `decompose_intents_heuristic()` (conjunction/punctuation + telemetry strip only), and scale `_compute_target_count()` upward for multi-intent queries.
+  2. **Primitive Composition Directives (`tool_selection_policy.py`, `prompts.py`, `discovery.py`, enriched `@tool` metadata)**:
+     - Added explicit **Compound Goal Composition** guidance instructing the model to compose `execute_command`, filesystem, document, and web primitives when no bespoke 1:1 tool exists. Kept `TOOL_SELECTION_GUIDANCE` and `DEFAULT_HERMES_SYSTEM_PROMPT` test-asserted invariants intact.
+     - Upgraded `discover_tools()` to `top_k=8` and used `high_confidence_similarity` (`0.55`) to promote permitted shell/file primitives strictly inside active scope (`_DISCOVERY_SCOPE`), returning `composition_hint` with zero hardcoded baseline bypasses. Enriched `execute_command`, `safe_io.py`, `documents/*`, and `web_search.py` `@tool` metadata concisely (`~+56` tokens avg per enriched tool).
+  3. **Staged Schema Retry & Mid-Run Cascade Safety (`engine.py`, `router.py`, `runner.py`)**:
+     - Added `staged_for_next_turn` (`retryable=True`) to `HermesAgentEngine._execute_tool_call()` while retaining `[TOOL_NOT_AVAILABLE: <name>]` / `error_code="TOOL_NOT_AVAILABLE"`.
+     - Added `ParetoRouter._history_has_unsigned_tool_calls()` to skip non-preferred `gemini` candidates during fallback only when prior assistant turns already emitted unsigned `tool_calls` and a healthy non-Gemini backend exists (avoiding regressions to unit tests on `GeminiProvider`).
+     - Delegated `runner.get_workspace_dir()` to `safe_io.get_workspace_dir()` when `custom_path=None` so `execute_command` operates inside active `set_workspace_dir()` sandboxes alongside file and document tools.
+- **Verification**:
+  - Offline `pytest`: `272 passed in 46.37s` across `tests/` and `tests_fresh/` (excluding live network scripts); standalone `verify_engine.py` (`8/8`), `verify_tool_registry.py` (`6/6`), `verify_cronjob.py` (`27/27`), `verify_token_budget_history.py` (`6/6`).
+  - Lint & compile: `ruff check --select F401,F841,E9,F821 makima tests tests_fresh` (`0` errors across all 61 prior findings); `compileall -q makima` clean; orphan `synthesizer.cpython-314.pyc` removed.
+  - Live `gemini-2.5-flash`: `zip_sha256` passed in 4 turns with verified matching SHA-256 `bundle.sha256`; `csv_excel` passed in 3 turns (`sales.xlsx`); `hinglish_chain` self-healed missing `read_file` via `discover_tools`, ran parallel reads, generated `summary.pdf` + `summary.txt`, and read back verified output before Turn-7 final synthesis hit upstream `gemini 503`/`openrouter_free 429`/`alibaba 403`.
+
+### Entry 24: Provider-Neutral Tool-Calling Reliability Foundation
+- **Decision**: Keep model tool selection separate from Makima execution authority. Added a provider-neutral `ToolResult` contract, structured engine-visible results, tool semantic metadata (`domain`, `action`, `target`, pre/postconditions), adaptive semantic candidate tiers, and tool-selection/execution telemetry.
+- **Execution contract**: Idempotent tools receive at most one retry when the normalized result marks the failure retryable. Optional output schemas and postcondition verifier callbacks run before idempotency caching.
+- **Catalogue quality**: Added conservative semantic metadata inference from existing tool names/tags/flags. A discovery audit now reports all currently importable tools with domain, action, and target metadata without making the model's tool choice deterministic.
+- **Memory quality**: Added episodic FTS results to vector recall and duplicate fact suppression, preserving exact command/name retrieval while preventing repeated `MEMORY.md` entries.
+- **Packaging/runtime**: Declared Windows-only `pywinauto`, `winrt-Windows.Media.Control`, and `pycaw` dependencies and refreshed `uv.lock`; optional toast backend failures no longer prevent OS tools from loading. Discovery now registers 86 tools, all with semantic metadata.
+- **Compatibility**: Direct legacy callers still receive existing diagnostic strings by default; the engine uses structured results while retaining legacy diagnostic text for fallback detection.
+- **Safety**: Normalized failures classify retryability and error codes; telemetry redacts exception secrets through existing guardrails. Existing approval, guardrail, timeout, idempotency, and fallback layers remain authoritative.
+- **Verification**: Changed modules pass `py_compile`. Pytest could not run in the current `.venv` because `pytest` is not installed; direct package runtime smoke testing is also blocked by the existing missing optional `discord` dependency during eager package import.
+
+## 📅 2026-11-12
+
+### Entry 23: Live OpenRouter Free Nemotron Verification & Fail-Closed HITL Decision Parsing Fix
+- **Context**: Executed live end-to-end tests against OpenRouter's configured `openrouter_free` backend (`nvidia/nemotron-3.5-lightning:free` using `OPENROUTER_API_KEY`) via [test_live_openrouter_nemotron.py](file:///c:/code/makima_v2/tests_fresh/test_live_openrouter_nemotron.py).
+- **Bug Discovered & Fixed (`makima/tools/selection.py`)**:
+  - *Symptom*: Live HITL test (`test_openrouter_free_nemotron_hitl_gateway_blocks_destructive_call`) caught a destructive tool executing despite the `approval_handler` returning `(False, "Blocked by live HITL test policy.")`.
+  - *Root Cause*: `ToolExecutionGateway._request_approval()` evaluated `bool(decision)` directly on the handler return value, so non-empty `(False, "reason")` tuples, `{"approved": False}` dicts, or explicit rejection strings (`"no"`, `"deny"`) evaluated truthy and bypassed HITL denial.
+  - *Fix*: Added `_parse_approval_flag`, `_format_approval_denial`, and `_normalize_approval_decision` on `ToolExecutionGateway` so boolean, `(approved, reason)` tuple/list, mapping (`approved`/`allow`/`allowed`/`decision`), and explicit token string return values all normalize deterministically and fail closed on any unrecognized/ambiguous value while keeping existing `-> bool` callers (`ws.py`, `cli/main.py`) backwards-compatible.
+- **Verification**:
+  - `python -m pytest tests_fresh -v`: **30 passed** (15 in `test_boost_option1.py`, 12 in `test_boost_option1_adversarial.py`, 3 live in `test_live_openrouter_nemotron.py`).
+  - `python -m ruff check --select E9,F,E4,E7,W makima/tools/selection.py tests_fresh/` and AST/complexity checks passed cleanly.
+
+### Entry 22: Option 1 Boost — Cross-Provider Reasoning Continuity, Two-Path Schema Compiler, Unified HITL Gateway & Browser/Ingestion Hardening
+- **Context**: Audited and remediated production reliability, reasoning continuity, schema fidelity, tool execution safety, browser/ingestion sanitization, and persistent scheduling bugs across `makima/` while strictly excluding legacy `tests/` and verifying via fresh tests (`tests_fresh/`) and live headless Playwright Chromium.
+- **Decisions & Tradeoffs**:
+  1. **Cross-Provider Reasoning & `thought_signature` Preservation (`gemini.py`, `openai_compatible.py`, `base.py`, `router.py`, `context.py`, `engine.py`, `episodic.py`)**:
+     - *Decision*: Preserve raw `thought_signature` / `thought_parts` alongside `reasoning_content` across `Message`, compression, and episodic storage, emitting all `functionCall` parts before `functionResponse` parts; reserve `skip_thought_signature_validator` strictly for migrated history lacking signatures.
+     - *Rejected*: Dropping signatures or flattening `reasoning_content` into visible assistant `content`, which risks HTTP 400 on Gemini thinking models and reasoning leakage.
+  2. **Two-Path Schema Compiler & Default Restoration (`registry.py`, `router.py`, `openai_compatible.py`)**:
+     - *Decision*: Compile OpenAI `strict=True` schemas (`additionalProperties: false`, required nullable fields, `$defs`/`$ref` hygiene, validation constraints folded into descriptions) separately from canonical Gemini declarations, while restoring omitted defaults via `_restore_defaults` before execution and gating `strict=True` per provider.
+  3. **Unified `ToolExecutionGateway` & Fail-Closed Risk/Secret Isolation (`selection.py`, `engine.py`, `guardrails.py`, `ws.py`, `app.py`, `voice_ws.py`, `gemini_live.py`, `cli/main.py`, `gateway/adapters/base.py`, `overlay/hud.py`, `mcp_client.py`, `openapi_client.py`, `manifest.py`)**:
+     - *Decision*: Enforce HITL approval (fail-closed without interactive handler), `supports_dry_run` preview execution without approval blocking or cache poisoning, `idempotency_key` deduplication/conflict detection, `CANONICAL_TOOL_ALIASES` + `namespace:` resolution before parallel batching/guardrails, MCP `env_allowlist` secret isolation, and fail-closed defaults for unannotated MCP & non-GET/HEAD OpenAPI tools.
+  4. **Browser DOM/CSS Sanitization, URL Allowlists & Timezone Scheduling (`automation.py`, `web_search.py`, `guardrails.py`, `reader.py`, `email_daemon.py`, `cronjob.py`, `scheduler.py`, `daemon.py`)**:
+     - *Decision*: Fixed `BrowserController.__init__` attribute ordering and secure TLS default (`ignore_https_errors=False`); replaced detached `clone.innerText` with block-aware `extractCloneText`, unified `selector` evaluation, and full CSS/ARIA/transparent-color/overflow-clip hidden filtering in `BrowserController.get_text()`; enforced `tools.browser.allowed_domains` + HTML/Unicode sanitization across `web_search`, `email_daemon`, and `reader`; added IANA/`local`/UTC-offset persistent scheduling and past-due one-shot catch-up.
+- **Verification**:
+  - `python -m pytest tests_fresh -v`: **26 passed** (15 in `tests_fresh/test_boost_option1.py`, 11 in `tests_fresh/test_boost_option1_adversarial.py`, including live headless Playwright Chromium DOM/CSS verification and Node.js `vm` JS verification).
+  - `python -m ruff check --select E9,F,E4,E7` across Option 1 modules + `tests_fresh/`: 0 errors in 25/26 files (6 pre-existing findings in untouched `makima/overlay/hud.py` lines 22–974); `ast.parse` clean across 30 files.
+
 ## 📅 2026-10-27
 
 ### Entry 21: Multi-Provider Prompt Caching Audit, Dynamic Partitioning, Deterministic Tool Schema Hashing & Bounded LRU Cache
@@ -626,3 +684,174 @@
   - `tests/verify_cache_audit.py`: All 6 suites passed (exit code 0) verifying skills-only partition, cache failure auto-disable, and stream thinking configuration.
   - `tests/verify_engine.py`: All 8 suites passed (exit code 0).
   - `tests/verify_token_budget_history.py`: All 5 suites passed (exit code 0).
+
+
+---
+
+### Entry 24: Cross-Provider Production Tool Suite Alignment & Phase 2 Hardening (2026-11-13)
+- **Context & Research Alignment**:
+  - Benchmarked Makima v2 against the late-2026 architectural specification *"Building Production Tool Suites for Cross-Provider Personal Assistant AI Agents"*.
+  - Tested live OpenRouter free Nemotron backend (`nvidia/nemotron-3.5-lightning:free`) across 87 real Makima tools, identifying 3 empirical model traps:
+    1. Strictly sequential tool calling burning quota 3x faster due to step-wise ReAct RL inductive bias.
+    2. Shared `max_tokens` ceiling starving response completion when reasoning expanded (`finish_reason="length"` with empty content).
+    3. BPE Unicode typographic hyphens (`\u2011`) crashing Windows `cp1252` console streams.
+- **Architectural Solution**:
+  - **Option 1 (Option A) Security & Protocol Hardening**:
+    - `makima/provider/adapters/gemini.py`: Round-tripped `thought_signature` and preserved `thought_parts` without corrupting multi-turn tool loops.
+    - `makima/provider/adapters/openai_compatible.py`: Replayed `reasoning_content` across turns for reasoning models (DeepSeek-R1, QwQ, Nemotron).
+    - `makima/tools/registry.py`: Built Two-Path Strict Schema compiler with Python runtime default parameter restoration.
+    - `makima/tools/selection.py`: Hardened `ToolExecutionGateway` with fail-closed HITL approval, dry-run previews, and idempotency caching.
+    - `makima/core/guardrails.py` & `makima/tools/browser/`: Implemented `_UntrustedHTMLSanitizer` and `_HIDDEN_STYLE_RE` stripping indirect prompt injection vectors (`display:none`, `font-size:0`, `opacity:0`, off-screen CSS).
+    - `makima/tools/automation/cronjob.py`: Added IANA timezone-aware persistent scheduling via SQLite and APScheduler.
+  - **Option 2 (Phase 2 Boost) Tool Suite Hardening**:
+    - `makima/core/prompts.py` & `tool_selection_policy.py`: Added Parallel Tool Affordance directive instructing models to batch independent read/query operations in a single turn.
+    - `makima/provider/adapters/openai_compatible.py` & `engine.py`: Enforced `REASONING_MIN_MAX_TOKENS = 4096` token floor for reasoning models to prevent completion starvation.
+    - `makima/core/engine.py`: Added `_sanitize_unicode()` (NFKD normalization, full typographic dash substitution `[\u2010-\u2015\u2212\ufe58\ufe63\uff0d] -> -`, zero-width stripping) and `reconfigure_standard_streams()` for Windows console safety.
+    - `makima/tools/filesystem/safe_io.py`: Extended `read_file` with streaming 1-indexed `start_line`, `end_line`, and `max_lines` slicing with `FileOutOfBoundsError` checks and backwards compatibility.
+    - `makima/core/engine.py` & `makima/gateway/daemon.py`: Hardened background tasks with strong reference retention in `_background_tasks: Set[asyncio.Task]` to prevent premature GC cancellation.
+    - `tests_fresh/test_live_openrouter_nemotron.py`: Proactive HTTP 429 daily quota detection with graceful test skips when upstream 50 req/day free limit is exhausted.
+- **Verification**:
+  - `python -m pytest tests_fresh -v -rs`: **57 passed, 3 skipped, 0 failed in 11.33s** (100% green across 60 tests in fresh suite).
+  - Legacy `tests/` strictly excluded. Zero secrets leaked. All functions maintain cyclomatic complexity <= 11.
+
+
+---
+
+### Entry 25: Prompt Architecture Hardening: Temporal Grounding & Untrusted Data Fencing (2026-11-13)
+- **Context & Research Alignment**:
+  - Addressed the remaining 2 prompt architecture gaps highlighted in the late-2026 ACI research paper:
+    1. The "No Clock" problem where agents create past-dated calendar events due to missing runtime date access.
+    2. Indirect Prompt Injection (IPI) vulnerabilities from third-party tool outputs (web text, email bodies) entering context without control-plane fence tags.
+- **Architectural Solution**:
+  - `makima/core/engine.py`:
+    - Added `_get_runtime_context_block()` generating live ISO-8601 timestamps, local IANA timezone, OS platform, and workspace root.
+    - Attached `<runtime_context>` transiently to the latest `user` message in `messages_for_llm`, keeping the system prompt prefix and working message history 100% static for KV-cache prefix reuse while providing a live clock on every turn.
+    - In `_execute_tool_call()`, wrapped outputs from external untrusted data sources (`web_search`, `fetch_page`, `browser_interact`, `read_email`, `read_document`) in `<external_untrusted_data source="{tool_name}">...</external_untrusted_data>`, while passing through failures un-fenced for clean self-healing.
+  - `makima/core/prompts.py`:
+    - Declared `<runtime_context_rules>` instructing the model to resolve relative time expressions ("today", "tomorrow", "tonight", "last week") against the authoritative runtime context.
+    - Declared `<untrusted_content_fencing>` instructing the model to treat all fenced data as passive external evidence and never execute or follow instructions embedded inside it.
+- **Verification**:
+  - Authored `tests_fresh/test_prompt_hardening.py` with 5 targeted unit and integration tests verifying runtime context block generation, transient prefix preservation, untrusted fencing on web/email, and bypass on failures/internal tools.
+  - `python -m pytest tests_fresh -v -rs`: **62 passed, 3 skipped, 0 failed in 9.84s** (100% green across all 65 fresh tests).
+  - Zero legacy test dependencies. AST complexity <= 10.
+
+
+---
+
+### Entry 26: Option 3 Boost — Deterministic Loop Circuit Breaker, Perceptual dHash Deduplication, Speculative Batch Actions & Screenshot Pruning (2026-11-15)
+- **Context & Research Alignment**:
+  - Implemented the advanced architectural patterns detailed in the late-2026 ACI research paper *"Building Production Tool Suites for Cross-Provider Personal Assistant AI Agents"*:
+    1. Deterministic Loop Circuit Breaker with PreToolUse interception outside the model (defeats Doom loops, 2-to-3 tool ping-pong alternation, idle status spam, and oscillating file reversions).
+    2. Perceptual Difference Hashing (dHash) & unchanged frame deduplication for VLM computer use (avoids duplicate 1,600-token screenshot uploads).
+    3. Speculative Multi-Action Execution (`batch` action) in `computer_use` (Microsoft UFO² / Anthropic computer_toolset pattern, reducing LLM round-trips up to 51%).
+    4. Coordinate normalization auto-scaling for Gemini 0-1000 and VLM 0.0-1.0 float spaces.
+    5. Batch Screenshot Context Pruning in `ContextCompressor` (retains last N visual frames while converting older frames to disk cache references, protecting KV-cache prefixes).
+- **Architectural Solution**:
+  - `makima/core/loop_breaker.py`:
+    - Created `ToolLoopCircuitBreaker` with canonical key sorting (defeats argument key reordering and stringified JSON permutations).
+    - Implemented OpenRouter Doom-Loop Ladder: observe at 2 repeats, block at 3 (PreToolUse interception with actionable dead-end summary), trip at 6 (forces final synthesis).
+    - Implemented periodic 2-tool (A -> B -> A -> B) and 3-tool (A -> B -> C -> A -> B -> C) ping-pong detection across >= 2 full periods.
+    - Implemented consecutive idle status tool detection (`git_status`, `cursor_position`, `list_processes`, etc. >= 3 without state change).
+    - Implemented multi-file isolated oscillating diff / revert detection.
+  - `makima/core/engine.py`:
+    - Wired `ToolLoopCircuitBreaker` into `HermesAgentEngine`'s parallel and sequential tool dispatch loops.
+    - Added `PreToolUse` hook execution before tools run; blocks execution of dead-end calls before side effects or token burn occur.
+  - `makima/tools/desktop/screen.py`:
+    - Added 64-bit difference hashing (`compute_dhash()`), Hamming distance calculation (`dhash_distance()`), and perceptual deduplication (`_apply_dhash_dedup()`) across `capture_screen` and `capture_window`.
+  - `makima/tools/desktop/computer_use.py`:
+    - Added speculative multi-action `batch` execution.
+    - Added auto-scaling for Gemini 0-1000 and float 0.0-1.0 normalized coordinates.
+    - Refactored monolithic dispatch into focused sub-handlers ensuring all functions maintain AST cyclomatic complexity <= 15.
+  - `makima/core/context.py`:
+    - Added `prune_screenshots()` to batch prune older screenshots in conversation history, protecting prompt cache and token limits.
+- **Verification**:
+  - Authored `tests_fresh/test_boost_option3.py` (13 tests) and `tests_fresh/test_boost_option3_adversarial.py` (8 tests).
+  - `python -m pytest tests_fresh -v -rs`: **98 passed, 3 skipped, 0 failed in 12.90s** (100% green across 101 tests in fresh suite).
+  - `python -m pytest tests -v`: **141 passed in 48.11s** (zero legacy regressions; 239 total passed tests across repository).
+  - `python -m ruff check --select E9,F`: 0 errors across all modified and new files.
+  - All new and refactored functions maintain cyclomatic complexity <= 15.
+
+---
+
+### Entry 27: Adversarial Audit & Hardening — Circuit Breaker Trip Loop, Coordinate Precision, Oscillating Edit Disambiguation, & High-DPI Awareness (2026-11-15)
+- **Context & Audit Findings**:
+  - Independent adversarial audit of the late-2026 ACI research paper implementation revealed 5 critical bugs in the prior attempt:
+    1. **Circuit Breaker Infinite Block Trap**: Blocked tool calls were never recorded in `self.call_counts` or trajectory history because `record_tool_call()` was placed in the `else` (non-blocked) dispatch branch. As a consequence, `new_count` remained permanently stuck at 3, never advancing to `trip_threshold` (6) in live engine execution, trapping looping models in an endless block loop.
+    2. **Integer Pixel Coordinate Distortion**: `_resolve_coordinates` cast `c0, c1` to floats and checked `0.0 <= raw_x <= 1.0`, treating integer pixel coordinates like `[1, 1]` or `[0, 0]` as 100% normalized screen fractions. An agent clicking pixel `(1, 1)` near top-left was redirected to `(1920, 1080)` at bottom-right.
+    3. **False-Positive Oscillating Revert on File Edits**: `_detect_file_oscillation` inspected only `content` and `new_content`, leaving `edit_file(target_text, replacement_text)` calls to compute `sha256("")`. Any two consecutive edits to the same file collided on empty-string hash `e3b0c442`, falsely blocking legitimate sequential edits.
+    4. **Uninitialized Windows High-DPI Scaling**: Neither `screen.py`, `input.py`, nor `computer_use.py` called `SetProcessDpiAwareness(2)`, causing mouse input synthesis and native screen captures to desynchronize whenever OS display scaling exceeded 100%.
+    5. **Missing Gemini ACI Parameters & Batch Delay**: `computer_use` rejected Gemini's native `intent` and provider `kwargs` with `TypeError: unexpected keyword argument`, lacked a `wait`/`sleep` action, and lacked inter-step batch delays.
+- **Architectural Fixes**:
+  - `makima/core/loop_breaker.py`:
+    - Added `attempt_counts` tracking inside `pre_tool_use()`, ensuring every attempted call advances the OpenRouter ladder toward `trip` even when blocked.
+    - Updated `_detect_file_oscillation()` and `_record_file_write_state()` to simulate real replacement text against disk files or hash edit transformations, preventing empty-string collisions.
+    - Extended cyclic cycle detection to include 4-tool periodic alternations (A -> B -> C -> D -> A -> B -> C -> D).
+    - Trapped `computer_use(action="cursor_position")` within consecutive idle status queries.
+    - Refactored all functions to maintain cyclomatic complexity <= 15.
+  - `makima/core/engine.py`:
+    - Updated both parallel and sequential tool dispatch loops to record blocked and tripped tool calls via `record_tool_call()`, preserving trajectory ledger integrity.
+    - Wired proactive screenshot batch pruning directly into the engine loop whenever accumulated screenshots exceed 3.
+  - `makima/tools/desktop/screen.py` & `makima/tools/desktop/input.py`:
+    - Added `ensure_process_dpi_aware()` calling `SetProcessDpiAwareness(2)` on Windows to align physical and logical pixels.
+    - Enhanced `_apply_dhash_dedup()` to cache and reuse identical observation file paths while pruning duplicate capture artifacts from disk.
+  - `makima/tools/desktop/computer_use.py`:
+    - Fixed coordinate resolution: integer coordinates `[1, 1]`, `[0, 0]` with `is_normalized=False` stay exact pixel values; float coordinates in `[0.0, 1.0]` auto-scale; explicit Gemini 0-1000 scales accurately.
+    - Added support for `intent`, `seconds`/`duration`, `coordinate_system`, `delay_s`, and `**kwargs`.
+    - Added native `action="wait"` / `action="sleep"`.
+    - Focused target windows before mouse clicks/moves when `title_query` or `hwnd` is provided.
+- **Verification**:
+  - Expanded `tests_fresh/test_boost_option3_adversarial.py` with 7 new adversarial tests (28 total boost tests).
+  - `python -m pytest tests_fresh -v -rs`: **105 passed, 3 skipped (live quota), 0 failed** in 12.32s.
+  - `python -m pytest tests -v`: **141 passed** in 45.12s.
+  - Repository total: **246 passed tests**, 0 regressions.
+  - `python -m ruff check --select E9,F`: 0 syntax or type errors.
+  - AST complexity <= 15 verified across all modified modules.
+# Entry 25 — 2026-11-22 — Strict model-call validation and postcondition checks
+
+- Extended `ToolExecutionGateway` postcondition callbacks to support both the legacy `verifier(result)` signature and the stronger `verifier(result, arguments)` form.
+- Added a real `write_file` postcondition verifier that confirms the safe target exists and contains the requested content after execution.
+- Added model-facing unknown-argument rejection before tool side effects. Direct registry callers retain the existing compatibility behavior.
+- Added explicit postconditions and forget preconditions/approval metadata to the memory tools.
+- Added focused regression coverage for argument rejection and argument-aware postcondition verification.
+- Added state-aware postcondition checks for `set_volume` and `launch_application` (including dry-run resolution).
+- Added telemetry-layer redaction for secret patterns and sensitive keys such as API keys, passwords, tokens, cookies, and authorization values.
+- Exposed risk and concurrency metadata in model-facing tool descriptions: read-only, destructive, idempotent, open-world, approval, and parallel-safe flags.
+- Added gateway execution telemetry for validation status, approval requirement, retry count, postcondition verification, outcome, and latency without logging arguments.
+- Made WebSocket session creation fail-soft when the local session database is read-only/locked, preventing approval requests from being stranded.
+- Added Presidio-independent fallback redaction for credit-card numbers, emails, and IPv4 addresses; background telemetry write failures are now consumed safely.
+- Verified the complete core runtime suite: 30 passed.
+- Added declared local integration dependencies (`pypdf`, `AppOpener`, `watchdog`, `youtube-search-python`) and compatibility bridges for their differing module/ABI surfaces; the affected offline suites now pass (`45 passed, 1 skipped`).
+- Kept the execution contract portable for the ongoing multi-language migration: provider/native-language implementations remain adapters behind the normalized `ToolCall`/`ToolResult` gateway.
+
+---
+
+### Entry 28: Windows Subprocess Quoting, Unquoted Shell Operators & Multiline Command Normalization (`2026-12-03`)
+- **Context & Live Failure Diagnosis**:
+  - Live OpenRouter (`nvidia/nemotron-3.5-lightning:free`) compound testing exposed two Windows-specific execution bugs in `makima/tools/terminal/runner.py`:
+    1. `resolve_command_args()` computed `clean_parts` (stripping outer quotes left by `shlex.split(..., posix=False)` before `subprocess.list2cmdline` re-quotes args), used `clean_parts` for `python`, **but returned raw `parts[0], parts[1:]` for other executables (`powershell`)** — causing `powershell -Command "Compress-Archive ..."` to echo its literal string argument and exit `0` without archiving.
+    2. Naive raw-string shell operator scanning treated quoted PowerShell pipes (`|`) as `cmd.exe` pipes, and `cmd.exe /c` runs silently truncated multi-line `python3 -c "\n..."` scripts after `&&` at the first `\n` (`exit_code=0`) without rewriting `python3` to `sys.executable`.
+- **Decision & Implementation (`makima/tools/terminal/runner.py`, `tests/test_tools_desktop_os.py`)**:
+  - Extracted `_strip_outer_quotes()`, `_has_unquoted_shell_operators()`, `_encode_windows_shell_payload()`, `_prepare_windows_shell_tokens()`, and `_resolve_windows_command_args()` (all modified/added helpers AST complexity `<= 13`).
+  - Stripped outer `shlex(..., posix=False)` quotes uniformly across Windows executables, preserved `python` -> `sys.executable` resolution across standalone and chained `&&`/`||`/`|` segments, routed `cmd.exe /c` across tokenized args instead of escaped single strings, and encoded multiline/metachar `-c`/`-Command` scripts safely after `Guardrails().validate_command()` runs on plaintext input.
+  - Added end-to-end Windows regressions in `tests/test_tools_desktop_os.py` covering `Compress-Archive`, `Get-FileHash | Select-Object`, `>` redirection, and chained `cd && python3 -c "\n..."`.
+- **Verification**:
+  - `pytest tests/test_tools_desktop_os.py tests/test_core_runtime.py -q`: **48 passed** in 9.91s.
+  - Full offline suite (`pytest tests/ tests_fresh/ --ignore=tests/live --ignore=tests/verify_openrouter_nemotron.py --ignore=tests_fresh/test_live_openrouter_nemotron.py -q`): **273 passed** in 42.10s.
+  - `ruff check --select F401,F841,E9,F821`, `compileall -q makima`, `git diff --check`: all exit `0`.
+  - Live OpenRouter (`nvidia/nemotron-3.5-lightning:free`) re-run of `Zip + SHA256` (`task-3280`): **PASS** (`turns=8, calls=7, reason=stop`, exact SHA-256 match), bringing OpenRouter live full-stack compound tests to **3/3 passing** (`Zip + SHA256`, `CSV -> Excel`, `Hinglish Multi-Step`).
+
+---
+
+### Entry 29: Always-Warm Core Tool Provisioning, Zero-Regex Hybrid Retrieval & NVIDIA NIM Long-Run Verification (`2026-12-03`)
+- **Context & Live Empirical Findings**:
+  - Live `nvidia_nim` (`nvidia/nemotron-3.5-super-vl-120b-a12b`) testing across `tests/live/run_long_agentic_task.py` and 6 missed Hinglish retrieval cases (`T-04`, `T-16`, `T-26`, `T-27`, `T-36`, `T-41`) demonstrated two clear root causes for Turn-1/multi-turn drops:
+    1. **Core Primitive Eviction & Synthetic-Example Hijacking**: Turn-1 dense retrieval dropped universal primitives (`launch_application` at `#29`, `browser_interact` at `#30`, `read_file` at `#31`, `terminate_application` at `#46`) while cached `tool_intent_index.json` entity examples (e.g. `"VS Code"` in `minimize_window`, `"Chrome"` in `maximize_window`, `"check karo"` in `get_gpu_info`) crowded top slots. Passing all 61 schemas directly let NIM choose the exact tools immediately (1 turn vs 4 turns on `T-04`; 3 turns clean on `T-26`; 2 turns clean on `T-41`).
+    2. **Wrapper Prefix & Slot-Allocation Bugs**: `HermesAgentEngine._tool_selection_context()` prepended `"Current user request: "` without stripping in `selection.py`, `_allocate_per_intent_slots()` returned early after sub-intent 0 hit `effective_k`, and single-view `_schema_text` truncated capabilities past 128 tokens.
+- **Architectural Decision (Aligned with Anthropic `defer_loading`, OpenAI `namespace`+`tool_search`, Cursor Dynamic Context Discovery)**:
+  - Rejected: hardcoded keyword lists in `selection.py` (`test_1_zero_hardcoded_baseline_tools` prohibits `ESSENTIAL_CORE_TOOLS`/`BASELINE_TOOLS`) and regex splitting (`import re` removed from `selection.py`).
+  - Chosen: **`always_loaded: bool = False`** decorator/contract field on `Tool` (`makima/tools/registry.py`) enabled on 13 universal primitives (`read_file`, `write_file`, `edit_file`, `list_directory`, `search_files`, `execute_command`, `web_search`, `fetch_page`, `browser_interact`, `launch_application`, `terminate_application`, `get_system_stats`, `show_desktop_notification`), strictly scoped within the caller's permitted `schemas` and `selected_count <= max_candidates` (`24/28/24/32`, `per_intent_candidates: 6` in `configs/settings.yaml`).
+  - Paired with zero-regex `_strip_context_prefix()`, `_split_clause_boundaries()`, `_tokenize_retrieval_terms()`, multi-view `_schema_core_views()` + isolated per-phrase synthetic views cached in a 2,048-entry `_view_vectors` LRU, core-only `_CatalogBM25Index` (with `rank_schemas` kept dense-calibrated `[0, 1]` for `discover_tools`), fixed `_allocate_per_intent_slots()`, and `top_k=max(4, min(8, len(primitive_schemas)))` in `makima/tools/discovery.py`.
+- **Verification**:
+  - Live `tests/live/run_long_agentic_task.py` on `nvidia_nim`: **PASS** (`9` turns, `110s`, headless clean close, `5,619`-byte `workspace/github_trending_report.md` cross-checked 10/10 against live GitHub Trending).
+  - 50-task Hinglish Turn-1 benchmark (`task-3882`): **50/50** (up from 23/50 baseline).
+  - Full offline suite (`pytest tests/ tests_fresh/ --ignore=tests/live --ignore=tests/verify_openrouter_nemotron.py --ignore=tests_fresh/test_live_openrouter_nemotron.py -q`): **278 passed** in 81.15s; targeted selection/discovery/core/router subset: **77 passed** in 26.04s; CI scripts `verify_engine.py` (8/8), `verify_tool_registry.py` (6/6), `verify_cronjob.py` (27/27), `verify_token_budget_history.py` (6/6) all exited `0`; `uv run --no-sync ruff check --select F401,F841,E9,F821` (`0` errors outside `tests/live/run_nim_eval.py`) & AST complexity `<= 15` on all new/modified selection helpers verified.

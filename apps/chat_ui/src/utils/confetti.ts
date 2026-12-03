@@ -1,4 +1,3 @@
-// Lightweight zero-dependency HTML5 Canvas confetti engine for Makima
 interface Particle {
   x: number;
   y: number;
@@ -11,10 +10,9 @@ interface Particle {
   alpha: number;
 }
 
-const COLORS = ['#818cf8', '#a78bfa', '#34d399', '#38bdf8', '#fbbf24', '#f472b6'];
+const COLORS = ['#38BDF8', '#0284C7', '#34D399', '#FBBF24', '#EFF3F8', '#9AA8BE'];
 
-export function launchConfetti(originX?: number, originY?: number, particleCount = 45) {
-  // Respect reduced-motion preferences
+export function launchConfetti(originX?: number, originY?: number, particleCount = 42) {
   if (typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
     return;
   }
@@ -58,7 +56,7 @@ export function launchConfetti(originX?: number, originY?: number, particleCount
     });
   }
 
-  let animationFrameId: number;
+  let animationFrameId = 0;
   const gravity = 0.22;
   const drag = 0.985;
 

@@ -37,21 +37,17 @@ export class ErrorBoundary extends Component<Props, State> {
       }
 
       return (
-        <div className="p-6 rounded-2xl bg-red-500/10 border border-red-500/20 text-white space-y-3 m-4">
-          <div className="flex items-center gap-2 text-red-400 font-semibold text-sm">
-            <AlertTriangle className="w-5 h-5 shrink-0" />
+        <div className="mk-error-boundary" role="alert">
+          <div className="mk-error-boundary-head">
+            <AlertTriangle size={18} className="shrink-0" aria-hidden="true" />
             <span>Something went wrong in {this.props.name || 'this component'}</span>
           </div>
-          <p className="text-xs text-white/70 font-mono bg-black/40 p-3 rounded-xl border border-white/5 break-words">
-            {this.state.error?.message || 'Unknown render error occurred.'}
+          <p className="mk-error-boundary-detail">
+            {this.state.error?.message || 'An unexpected rendering error occurred.'}
           </p>
-          <button
-            type="button"
-            onClick={this.handleReset}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-xl bg-white/10 hover:bg-white/20 text-white transition-colors"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Try Again</span>
+          <button type="button" onClick={this.handleReset} className="mk-btn">
+            <RefreshCw size={14} aria-hidden="true" />
+            <span>Try again</span>
           </button>
         </div>
       );

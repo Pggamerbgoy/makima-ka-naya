@@ -19,11 +19,14 @@ class ToolCall(BaseModel):
     id: str
     name: str
     arguments: Dict[str, Any] = Field(default_factory=dict)
+    thought_signature: Optional[str] = None
 
 
 class Message(BaseModel):
     role: str  # "system", "user", "assistant", "tool"
     content: Optional[str] = None
+    reasoning_content: Optional[str] = None
+    thought_parts: Optional[List[Dict[str, Any]]] = None
     tool_calls: Optional[List[ToolCall]] = None
     tool_call_id: Optional[str] = None
     name: Optional[str] = None
@@ -31,12 +34,16 @@ class Message(BaseModel):
 
 class StreamChunk(BaseModel):
     delta: str = ""
+    reasoning_delta: Optional[str] = None
+    thought_parts: Optional[List[Dict[str, Any]]] = None
     tool_calls: Optional[List[ToolCall]] = None
     finish_reason: Optional[str] = None
 
 
 class ProviderResponse(BaseModel):
     content: Optional[str] = None
+    reasoning_content: Optional[str] = None
+    thought_parts: Optional[List[Dict[str, Any]]] = None
     tool_calls: List[ToolCall] = Field(default_factory=list)
     finish_reason: str = "stop"
     usage: Optional[Dict[str, int]] = None

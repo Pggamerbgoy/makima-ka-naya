@@ -7,9 +7,11 @@ Zero-Hardcoding Guarantee: Dynamically reads GEMINI_API_KEY and backend config.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
 from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
@@ -33,6 +35,36 @@ from makima.provider.cache import (
 from makima.provider.circuit_breaker import CircuitBreaker
 
 logger = logging.getLogger(__name__)
+
+
+def _encode_thought_signature(raw: Any) -> Optional[str]:
+    """Serializes opaque Gemini thought_signature bytes into a JSON-safe string."""
+    if not raw:
+        return None
+    if isinstance(raw, (bytes, bytearray)):
+        return "b64:" + base64.b64encode(bytes(raw)).decode("ascii")
+    if isinstance(raw, str):
+        return raw
+    return str(raw)
+
+
+def _decode_thought_signature(sig: Any) -> Optional[bytes]:
+    """Deserializes a stored thought_signature back into raw bytes for Google GenAI Part replay."""
+    if not sig:
+        return None
+    if isinstance(sig, (bytes, bytearray)):
+        return bytes(sig)
+    if isinstance(sig, str):
+        if sig.startswith("b64:"):
+            try:
+                return base64.b64decode(sig[4:].encode("ascii"))
+            except Exception:
+                return sig[4:].encode("utf-8")
+        try:
+            return base64.b64decode(sig.encode("ascii"), validate=True)
+        except Exception:
+            return sig.encode("utf-8")
+    return None
 
 
 class RollingTPMTracker:
@@ -103,12 +135,15 @@ def _sanitize_gemini_schema(raw: Any) -> Any:
     """
     Recursively purges JSON-schema meta keywords ($schema, $id, $comment, etc.)
     and unsupported attributes that violate Google GenAI's strict types.Schema
-    (extra='forbid') constraints.
+    (extra='forbid') constraints. Also unwraps single-type nullable anyOf unions
+    so strict OpenAI-style schemas never break Gemini declarations.
     """
     if not isinstance(raw, dict):
         return raw
 
     cleaned: Dict[str, Any] = {}
+    extra_hints: List[str] = []
+
     for k, v in raw.items():
         norm_k = k
         if k == "$ref":
@@ -117,8 +152,35 @@ def _sanitize_gemini_schema(raw: Any) -> Any:
             norm_k = "defs"
         elif k in ("oneOf", "allOf"):
             norm_k = "anyOf"
+        elif k == "const":
+            if isinstance(v, str):
+                if "enum" not in raw and "enum" not in cleaned:
+                    cleaned["enum"] = [v]
+                if "type" not in raw and "type" not in cleaned:
+                    cleaned["type"] = "string"
+            elif v is not None:
+                if "type" not in raw and "type" not in cleaned:
+                    if isinstance(v, bool):
+                        cleaned["type"] = "boolean"
+                    elif isinstance(v, int):
+                        cleaned["type"] = "integer"
+                    elif isinstance(v, float):
+                        cleaned["type"] = "number"
+                try:
+                    extra_hints.append(f"[Constraint: must equal {json.dumps(v, ensure_ascii=False)}]")
+                except Exception:
+                    extra_hints.append(f"[Constraint: must equal {v!r}]")
+            continue
         elif k.startswith("$"):
             # Purge all JSON-schema meta keywords ($schema, $id, $comment, etc.)
+            continue
+
+        if norm_k == "ref" and isinstance(v, str):
+            if v.startswith("#/$defs/"):
+                v = "#/defs/" + v[len("#/$defs/"):]
+            elif v.startswith("#/definitions/"):
+                v = "#/defs/" + v[len("#/definitions/"):]
+            cleaned["ref"] = v
             continue
 
         if norm_k == "properties" and isinstance(v, dict):
@@ -145,9 +207,39 @@ def _sanitize_gemini_schema(raw: Any) -> Any:
             continue
 
         if norm_k in ("anyOf", "any_of") and isinstance(v, list):
-            cleaned["anyOf"] = [
-                _sanitize_gemini_schema(it) if isinstance(it, dict) else it for it in v
+            non_null_items = [
+                it for it in v if not (isinstance(it, dict) and it.get("type") == "null")
             ]
+            has_null = len(non_null_items) < len(v)
+            if has_null and len(non_null_items) == 1 and isinstance(non_null_items[0], dict):
+                unwrapped = _sanitize_gemini_schema(non_null_items[0])
+                if isinstance(unwrapped, dict):
+                    for uk, uv in unwrapped.items():
+                        cleaned.setdefault(uk, uv)
+                    cleaned["nullable"] = True
+                continue
+            cleaned["anyOf"] = [
+                _sanitize_gemini_schema(it) if isinstance(it, dict) else it for it in non_null_items
+            ]
+            if has_null:
+                cleaned["nullable"] = True
+            continue
+
+        if norm_k == "enum" and isinstance(v, list):
+            if all(isinstance(item, str) for item in v):
+                cleaned["enum"] = list(v)
+            else:
+                non_null_vals = [item for item in v if item is not None]
+                if len(non_null_vals) < len(v):
+                    cleaned["nullable"] = True
+                if non_null_vals and all(isinstance(item, str) for item in non_null_vals):
+                    cleaned["enum"] = non_null_vals
+                elif non_null_vals:
+                    try:
+                        vals_repr = ", ".join(json.dumps(item, ensure_ascii=False) for item in non_null_vals)
+                    except Exception:
+                        vals_repr = ", ".join(repr(item) for item in non_null_vals)
+                    extra_hints.append(f"[Allowed values: {vals_repr}]")
             continue
 
         if norm_k not in _ALLOWED_GEMINI_SCHEMA_KEYS:
@@ -165,6 +257,12 @@ def _sanitize_gemini_schema(raw: Any) -> Any:
             cleaned[norm_k] = _sanitize_gemini_schema(v)
         else:
             cleaned[norm_k] = v
+
+    if extra_hints:
+        existing_desc = str(cleaned.get("description") or "").strip()
+        hint_blob = " ".join(h for h in extra_hints if h not in existing_desc)
+        if hint_blob:
+            cleaned["description"] = f"{existing_desc} {hint_blob}".strip() if existing_desc else hint_blob
 
     if "properties" in cleaned and "type" not in cleaned:
         cleaned["type"] = "object"
@@ -220,7 +318,12 @@ class GeminiProvider(BaseProvider):
     def _get_client(self) -> genai.Client:
         """Lazy initialization of genai.Client with active API key."""
         import os
-        api_key = self.config.api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        raw_key = self.config.api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        if raw_key and "," in raw_key:
+            keys = [k.strip() for k in raw_key.split(",") if k.strip()]
+            api_key = keys[0] if keys else None
+        else:
+            api_key = raw_key.strip() if isinstance(raw_key, str) else raw_key
         if not api_key:
             raise ValueError(
                 f"Missing API key for Gemini backend '{self.name}'. "
@@ -330,17 +433,76 @@ class GeminiProvider(BaseProvider):
                     )
                 )
             else:
-                if msg.content:
+                replayed_non_thought_texts: List[str] = []
+                deferred_non_thought_parts: List[types.Part] = []
+                if msg.role == "assistant" and getattr(msg, "thought_parts", None):
+                    for tp in msg.thought_parts or []:
+                        if not isinstance(tp, dict):
+                            continue
+                        is_tp_thought = bool(tp.get("thought", True))
+                        tp_kwargs: Dict[str, Any] = {}
+                        if is_tp_thought:
+                            tp_kwargs["thought"] = True
+                        if tp.get("text") is not None:
+                            tp_kwargs["text"] = str(tp["text"])
+                        sig_bytes = _decode_thought_signature(tp.get("thought_signature"))
+                        if sig_bytes is not None:
+                            tp_kwargs["thought_signature"] = sig_bytes
+                        if "text" in tp_kwargs or "thought_signature" in tp_kwargs:
+                            part_obj = types.Part(**tp_kwargs)
+                            if is_tp_thought:
+                                parts.append(part_obj)
+                            else:
+                                if tp.get("text"):
+                                    replayed_non_thought_texts.append(str(tp["text"]))
+                                deferred_non_thought_parts.append(part_obj)
+
+                replayed_text = "".join(replayed_non_thought_texts)
+                if deferred_non_thought_parts:
+                    if msg.content and replayed_text and msg.content != replayed_text:
+                        if msg.content.startswith(replayed_text):
+                            parts.extend(deferred_non_thought_parts)
+                            remainder = msg.content[len(replayed_text):]
+                            if remainder:
+                                parts.append(types.Part.from_text(text=remainder))
+                        elif msg.content.endswith(replayed_text):
+                            prefix = msg.content[:-len(replayed_text)]
+                            if prefix:
+                                parts.append(types.Part.from_text(text=prefix))
+                            parts.extend(deferred_non_thought_parts)
+                        else:
+                            for p_obj in deferred_non_thought_parts:
+                                p_sig = getattr(p_obj, "thought_signature", None)
+                                if p_sig is not None:
+                                    parts.append(types.Part(thought_signature=p_sig))
+                            parts.append(types.Part.from_text(text=msg.content))
+                    else:
+                        parts.extend(deferred_non_thought_parts)
+                        if msg.content and not replayed_text:
+                            parts.append(types.Part.from_text(text=msg.content))
+                elif msg.content:
                     parts.append(types.Part.from_text(text=msg.content))
 
                 if msg.tool_calls:
                     for tc in msg.tool_calls:
-                        parts.append(
-                            types.Part.from_function_call(
-                                name=tc.name,
-                                args=tc.arguments or {},
+                        sig_bytes = _decode_thought_signature(getattr(tc, "thought_signature", None))
+                        if sig_bytes is not None:
+                            parts.append(
+                                types.Part(
+                                    function_call=types.FunctionCall(
+                                        name=tc.name,
+                                        args=tc.arguments or {},
+                                    ),
+                                    thought_signature=sig_bytes,
+                                )
                             )
-                        )
+                        else:
+                            parts.append(
+                                types.Part.from_function_call(
+                                    name=tc.name,
+                                    args=tc.arguments or {},
+                                )
+                            )
 
             if not parts:
                 continue
@@ -526,38 +688,71 @@ class GeminiProvider(BaseProvider):
         memory_part = f"\n{memory_match.group(0)}" if memory_match else ""
         return f"{base_instruction}{memory_part}"
 
-    async def _generate_live(
+    def _build_live_function_declarations(
+        self,
+        tools: Optional[List[Dict[str, Any]]],
+    ) -> List[Dict[str, Any]]:
+        """Convert canonical tool schemas into sanitized Gemini Live declarations."""
+        if not tools:
+            return []
+        declarations: List[Dict[str, Any]] = []
+        for t in canonicalize_tool_schemas(tools) or []:
+            fn = t.get("function", t)
+            name = fn.get("name")
+            if name:
+                clean_params = self._clean_live_schema(_sanitize_gemini_schema(fn.get("parameters", {})))
+                declarations.append({
+                    "name": name,
+                    "description": fn.get("description", ""),
+                    "parameters": clean_params,
+                })
+        return declarations
+
+    @staticmethod
+    def _format_live_message(msg: Message) -> Optional[str]:
+        """Format a single Message into a compact line for live prompt context."""
+        if msg.role == "user" and msg.content:
+            return f"User: {msg.content}"
+        if msg.role == "assistant":
+            if msg.content:
+                return f"Assistant: {msg.content}"
+            if msg.tool_calls:
+                calls = ", ".join(f"{c.name}({json.dumps(c.arguments or {})})" for c in msg.tool_calls)
+                return f"Assistant invoked tool: {calls}"
+        elif msg.role == "tool":
+            tool_desc = f"Tool Result ({msg.name or getattr(msg, 'tool_call_id', 'tool')})"
+            return f"{tool_desc}: {(msg.content or '')[:1500]}"
+        return None
+
+    @classmethod
+    def _serialize_live_prompt(cls, messages: List[Message]) -> str:
+        """Render recent multi-turn conversation and tool outputs into a compact live prompt."""
+        recent_context = [line for m in messages if (line := cls._format_live_message(m))]
+        last_msg = messages[-1] if messages else None
+        if last_msg and last_msg.role == "tool":
+            return (
+                "Here is the ongoing conversation and latest tool execution results:\n"
+                + "\n".join(recent_context[-8:])
+                + "\n\nPlease provide your response or next tool call based on these results."
+            )
+        if len(recent_context) > 1:
+            history_str = "\n".join(recent_context[:-1][-6:])
+            curr_req = (last_msg.content if last_msg else "") or ""
+            return f"Previous conversation:\n{history_str}\n\nCurrent user request: {curr_req}"
+        return (last_msg.content if last_msg else "") or "Hello"
+
+    def _prepare_live_turn(
         self,
         messages: List[Message],
-        tools: Optional[List[Dict[str, Any]]] = None,
-        system_prompt: Optional[str] = None,
-        temperature: float = 0.7,
-        max_tokens: Optional[int] = None,
-        **kwargs,
-    ) -> ProviderResponse:
-        """Executes full-duplex WebSocket Live turn for models that require bidiGenerateContent."""
-        start_time = time.monotonic()
+        tools: Optional[List[Dict[str, Any]]],
+        system_prompt: Optional[str],
+    ) -> Tuple[genai.Client, types.LiveConnectConfig, int, str]:
+        """Build LiveConnectConfig, TPM token estimate, and serialized prompt for bidi live turns."""
         client = self._get_client()
-
-        function_declarations = []
-        if tools:
-            canonical_tools = canonicalize_tool_schemas(tools) or []
-            for t in canonical_tools:
-                fn = t.get("function", t)
-                name = fn.get("name")
-                description = fn.get("description", "")
-                parameters = fn.get("parameters", {})
-                if name:
-                    clean_params = self._clean_live_schema(_sanitize_gemini_schema(parameters))
-                    function_declarations.append({
-                        "name": name,
-                        "description": description,
-                        "parameters": clean_params,
-                    })
+        function_declarations = self._build_live_function_declarations(tools)
 
         thinking_cfg = None
-        model_lower = str(self.config.model or "").lower()
-        if "extended-thinking" in model_lower:
+        if "extended-thinking" in str(self.config.model or "").lower():
             thinking_cfg = types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
 
         lean_instruction = self._compact_live_system_instruction(system_prompt)
@@ -572,42 +767,32 @@ class GeminiProvider(BaseProvider):
                 voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Aoede"))
             ),
         )
+        est_tokens = len(lean_instruction) // 3 + len(function_declarations) * 90 + 200
+        return client, live_config, est_tokens, self._serialize_live_prompt(messages)
+
+    async def _generate_live(
+        self,
+        messages: List[Message],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+        **kwargs,
+    ) -> ProviderResponse:
+        """Executes full-duplex WebSocket Live turn for models that require bidiGenerateContent."""
+        start_time = time.monotonic()
+        client, live_config, est_tokens, full_prompt = self._prepare_live_turn(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+        )
 
         # Apply sliding window TPM protection before opening WebSocket
-        est_tokens = len(lean_instruction) // 3 + len(function_declarations) * 90 + 200
         await _GLOBAL_LIVE_TPM_TRACKER.acquire(est_tokens)
 
         cm = client.aio.live.connect(model=self.config.model, config=live_config)
         session = await cm.__aenter__()
         try:
-            recent_context = []
-            for m in messages:
-                if m.role == "user" and m.content:
-                    recent_context.append(f"User: {m.content}")
-                elif m.role == "assistant":
-                    if m.content:
-                        recent_context.append(f"Assistant: {m.content}")
-                    elif m.tool_calls:
-                        c_str = ", ".join(f"{c.name}({json.dumps(c.arguments or {})})" for c in m.tool_calls)
-                        recent_context.append(f"Assistant invoked tool: {c_str}")
-                elif m.role == "tool":
-                    tool_desc = f"Tool Result ({m.name or getattr(m, 'tool_call_id', 'tool')})"
-                    recent_context.append(f"{tool_desc}: {m.content[:1500]}")
-
-            last_msg = messages[-1] if messages else None
-            if last_msg and last_msg.role == "tool":
-                full_prompt = (
-                    "Here is the ongoing conversation and latest tool execution results:\n"
-                    + "\n".join(recent_context[-8:])
-                    + "\n\nPlease provide your response or next tool call based on these results."
-                )
-            elif recent_context and len(recent_context) > 1:
-                history_str = "\n".join(recent_context[:-1][-6:])
-                curr_req = (last_msg.content if last_msg else "") or ""
-                full_prompt = f"Previous conversation:\n{history_str}\n\nCurrent user request: {curr_req}"
-            else:
-                full_prompt = (last_msg.content if last_msg else "") or "Hello"
-
             await session.send(input=full_prompt, end_of_turn=True)
 
             content_pieces: List[str] = []
@@ -651,77 +836,18 @@ class GeminiProvider(BaseProvider):
         **kwargs,
     ) -> AsyncIterator[StreamChunk]:
         """Streams text chunks in real-time from bidi WebSocket live session."""
-        client = self._get_client()
-
-        function_declarations = []
-        if tools:
-            canonical_tools = canonicalize_tool_schemas(tools) or []
-            for t in canonical_tools:
-                fn = t.get("function", t)
-                name = fn.get("name")
-                description = fn.get("description", "")
-                parameters = fn.get("parameters", {})
-                if name:
-                    clean_params = self._clean_live_schema(_sanitize_gemini_schema(parameters))
-                    function_declarations.append({
-                        "name": name,
-                        "description": description,
-                        "parameters": clean_params,
-                    })
-
-        thinking_cfg = None
-        model_lower = str(self.config.model or "").lower()
-        if "extended-thinking" in model_lower:
-            thinking_cfg = types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
-
-        lean_instruction = self._compact_live_system_instruction(system_prompt)
-        tools_config = [types.Tool(function_declarations=function_declarations)] if function_declarations else None
-        live_config = types.LiveConnectConfig(
-            response_modalities=[types.Modality.AUDIO],
-            output_audio_transcription=types.AudioTranscriptionConfig(),
-            tools=tools_config,
-            system_instruction=lean_instruction,
-            thinking_config=thinking_cfg,
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Aoede"))
-            ),
+        client, live_config, est_tokens, full_prompt = self._prepare_live_turn(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
         )
 
         # Apply sliding window TPM protection before opening WebSocket
-        est_tokens = len(lean_instruction) // 3 + len(function_declarations) * 90 + 200
         await _GLOBAL_LIVE_TPM_TRACKER.acquire(est_tokens)
 
         cm = client.aio.live.connect(model=self.config.model, config=live_config)
         session = await cm.__aenter__()
         try:
-            recent_context = []
-            for m in messages:
-                if m.role == "user" and m.content:
-                    recent_context.append(f"User: {m.content}")
-                elif m.role == "assistant":
-                    if m.content:
-                        recent_context.append(f"Assistant: {m.content}")
-                    elif m.tool_calls:
-                        c_str = ", ".join(f"{c.name}({json.dumps(c.arguments or {})})" for c in m.tool_calls)
-                        recent_context.append(f"Assistant invoked tool: {c_str}")
-                elif m.role == "tool":
-                    tool_desc = f"Tool Result ({m.name or getattr(m, 'tool_call_id', 'tool')})"
-                    recent_context.append(f"{tool_desc}: {m.content[:1500]}")
-
-            last_msg = messages[-1] if messages else None
-            if last_msg and last_msg.role == "tool":
-                full_prompt = (
-                    "Here is the ongoing conversation and latest tool execution results:\n"
-                    + "\n".join(recent_context[-8:])
-                    + "\n\nPlease provide your response or next tool call based on these results."
-                )
-            elif recent_context and len(recent_context) > 1:
-                history_str = "\n".join(recent_context[:-1][-6:])
-                curr_req = (last_msg.content if last_msg else "") or ""
-                full_prompt = f"Previous conversation:\n{history_str}\n\nCurrent user request: {curr_req}"
-            else:
-                full_prompt = (last_msg.content if last_msg else "") or "Hello"
-
             await session.send(input=full_prompt, end_of_turn=True)
 
             async for resp in session.receive():
@@ -745,6 +871,75 @@ class GeminiProvider(BaseProvider):
                     break
         finally:
             await cm.__aexit__(None, None, None)
+
+    async def _prepare_standard_request(
+        self,
+        messages: List[Message],
+        tools: Optional[List[Dict[str, Any]]],
+        system_prompt: Optional[str],
+        temperature: float,
+        max_tokens: Optional[int],
+        kwargs: Dict[str, Any],
+    ) -> Tuple[
+        genai.Client,
+        List[types.Content],
+        Optional[List[types.Tool]],
+        Optional[types.ToolConfig],
+        Optional[str],
+        Optional[types.ThinkingConfig],
+        types.GenerateContentConfig,
+    ]:
+        """Build GenAI client, converted messages/tools, cache, and GenerateContentConfig."""
+        client = self._get_client()
+        contents = self._convert_messages(messages)
+        gemini_tools = self._convert_tools(tools)
+
+        # Auto-synthesize minimal declarations for historical function calls if tools was omitted,
+        # preventing Google GenAI 400 "Tool call not found in tools" during synthesis passes.
+        historical_fn_names: Set[str] = set()
+        for c in contents:
+            if c.parts:
+                for p in c.parts:
+                    if p.function_call and p.function_call.name:
+                        historical_fn_names.add(p.function_call.name)
+                    elif p.function_response and p.function_response.name:
+                        historical_fn_names.add(p.function_response.name)
+
+        if historical_fn_names and not gemini_tools:
+            synth_decls = [
+                types.FunctionDeclaration(
+                    name=fn_name,
+                    description=f"Historical tool declaration for {fn_name}",
+                    parameters={"type": "object", "properties": {}},
+                )
+                for fn_name in sorted(historical_fn_names)
+            ]
+            gemini_tools = [types.Tool(function_declarations=synth_decls)]
+
+        tool_config: Optional[types.ToolConfig] = None
+        if kwargs.get("tool_choice") == "none" or kwargs.get("force_synthesis") or (tools is None and historical_fn_names):
+            tool_config = types.ToolConfig(
+                function_calling_config=types.FunctionCallingConfig(
+                    mode="NONE"
+                )
+            )
+
+        cached_content_name = await self._get_or_create_context_cache(
+            system_prompt=system_prompt,
+            gemini_tools=gemini_tools,
+        )
+
+        thinking_config = self._resolve_thinking_config(kwargs)
+        config = self._build_generate_config(
+            cached_content_name=cached_content_name,
+            system_prompt=system_prompt,
+            gemini_tools=gemini_tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tool_config=tool_config,
+            thinking_config=thinking_config,
+        )
+        return client, contents, gemini_tools, tool_config, cached_content_name, thinking_config, config
 
     async def generate(
         self,
@@ -775,54 +970,21 @@ class GeminiProvider(BaseProvider):
                 raise
 
         try:
-            client = self._get_client()
-            contents = self._convert_messages(messages)
-            gemini_tools = self._convert_tools(tools)
-
-            # Auto-synthesize minimal declarations for historical function calls if tools was omitted,
-            # preventing Google GenAI 400 "Tool call not found in tools" during synthesis passes.
-            historical_fn_names: Set[str] = set()
-            for c in contents:
-                if c.parts:
-                    for p in c.parts:
-                        if p.function_call and p.function_call.name:
-                            historical_fn_names.add(p.function_call.name)
-                        elif p.function_response and p.function_response.name:
-                            historical_fn_names.add(p.function_response.name)
-
-            if historical_fn_names and not gemini_tools:
-                synth_decls = [
-                    types.FunctionDeclaration(
-                        name=fn_name,
-                        description=f"Historical tool declaration for {fn_name}",
-                        parameters={"type": "object", "properties": {}},
-                    )
-                    for fn_name in sorted(historical_fn_names)
-                ]
-                gemini_tools = [types.Tool(function_declarations=synth_decls)]
-
-            tool_config: Optional[types.ToolConfig] = None
-            if kwargs.get("tool_choice") == "none" or kwargs.get("force_synthesis") or (tools is None and historical_fn_names):
-                tool_config = types.ToolConfig(
-                    function_calling_config=types.FunctionCallingConfig(
-                        mode="NONE"
-                    )
-                )
-
-            cached_content_name = await self._get_or_create_context_cache(
+            (
+                client,
+                contents,
+                gemini_tools,
+                tool_config,
+                cached_content_name,
+                thinking_config,
+                config,
+            ) = await self._prepare_standard_request(
+                messages=messages,
+                tools=tools,
                 system_prompt=system_prompt,
-                gemini_tools=gemini_tools,
-            )
-
-            thinking_config = self._resolve_thinking_config(kwargs)
-            config = self._build_generate_config(
-                cached_content_name=cached_content_name,
-                system_prompt=system_prompt,
-                gemini_tools=gemini_tools,
                 temperature=temperature,
                 max_tokens=max_tokens,
-                tool_config=tool_config,
-                thinking_config=thinking_config,
+                kwargs=kwargs,
             )
 
             try:
@@ -865,16 +1027,39 @@ class GeminiProvider(BaseProvider):
             elapsed_ms = (time.monotonic() - start_time) * 1000.0
             await self._on_success()
 
-            # Parse content and function calls
-            content_text = ""
+            # Parse content, thought parts, signatures, and function calls
+            content_parts: List[str] = []
+            reasoning_parts: List[str] = []
+            thought_parts: List[Dict[str, Any]] = []
             parsed_tool_calls: List[ToolCall] = []
 
             if response.candidates:
                 candidate = response.candidates[0]
                 if candidate.content and candidate.content.parts:
                     for part in candidate.content.parts:
-                        if part.text:
-                            content_text += part.text
+                        part_sig = _encode_thought_signature(getattr(part, "thought_signature", None))
+                        is_thought = bool(getattr(part, "thought", False))
+                        if is_thought:
+                            if part.text:
+                                reasoning_parts.append(part.text)
+                            tp_entry: Dict[str, Any] = {"thought": True}
+                            if part.text is not None:
+                                tp_entry["text"] = part.text
+                            if part_sig is not None:
+                                tp_entry["thought_signature"] = part_sig
+                            thought_parts.append(tp_entry)
+                        else:
+                            if part.text:
+                                content_parts.append(part.text)
+                            if not part.function_call and part_sig is not None:
+                                nt_entry: Dict[str, Any] = {
+                                    "thought": False,
+                                    "thought_signature": part_sig,
+                                }
+                                if part.text is not None:
+                                    nt_entry["text"] = part.text
+                                thought_parts.append(nt_entry)
+
                         if part.function_call:
                             fn_call = part.function_call
                             call_id = f"call_{uuid.uuid4().hex[:8]}"
@@ -883,8 +1068,12 @@ class GeminiProvider(BaseProvider):
                                     id=call_id,
                                     name=fn_call.name,
                                     arguments=dict(fn_call.args) if fn_call.args else {},
+                                    thought_signature=part_sig,
                                 )
                             )
+
+            content_text = "".join(content_parts)
+            reasoning_text = "".join(reasoning_parts) or None
 
             finish_reason = "stop"
             if parsed_tool_calls:
@@ -916,6 +1105,8 @@ class GeminiProvider(BaseProvider):
                 model=self.config.model,
                 latency_ms=elapsed_ms,
                 raw=response,
+                reasoning_content=reasoning_text,
+                thought_parts=thought_parts or None,
             )
 
         except Exception as e:
@@ -933,65 +1124,37 @@ class GeminiProvider(BaseProvider):
     ) -> AsyncIterator[StreamChunk]:
         await self._before_call()
         if self._is_live_model():
-            async for chunk in self._stream_live(
+            try:
+                async for chunk in self._stream_live(
+                    messages=messages,
+                    tools=tools,
+                    system_prompt=system_prompt,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    **kwargs,
+                ):
+                    yield chunk
+                await self._on_success()
+                return
+            except Exception as e:
+                await self._on_failure(e)
+                raise
+        try:
+            (
+                client,
+                contents,
+                gemini_tools,
+                tool_config,
+                cached_content_name,
+                thinking_config,
+                config,
+            ) = await self._prepare_standard_request(
                 messages=messages,
                 tools=tools,
                 system_prompt=system_prompt,
                 temperature=temperature,
                 max_tokens=max_tokens,
-                **kwargs,
-            ):
-                yield chunk
-            return
-        try:
-            client = self._get_client()
-            contents = self._convert_messages(messages)
-            gemini_tools = self._convert_tools(tools)
-
-            # Auto-synthesize minimal declarations for historical function calls if tools was omitted,
-            # preventing Google GenAI 400 "Tool call not found in tools" during synthesis passes.
-            historical_fn_names: Set[str] = set()
-            for c in contents:
-                if c.parts:
-                    for p in c.parts:
-                        if p.function_call and p.function_call.name:
-                            historical_fn_names.add(p.function_call.name)
-                        elif p.function_response and p.function_response.name:
-                            historical_fn_names.add(p.function_response.name)
-
-            if historical_fn_names and not gemini_tools:
-                synth_decls = [
-                    types.FunctionDeclaration(
-                        name=fn_name,
-                        description=f"Historical tool declaration for {fn_name}",
-                        parameters={"type": "object", "properties": {}},
-                    )
-                    for fn_name in sorted(historical_fn_names)
-                ]
-                gemini_tools = [types.Tool(function_declarations=synth_decls)]
-
-            tool_config: Optional[types.ToolConfig] = None
-            if kwargs.get("tool_choice") == "none" or kwargs.get("force_synthesis") or (tools is None and historical_fn_names):
-                tool_config = types.ToolConfig(
-                    function_calling_config=types.FunctionCallingConfig(
-                        mode="NONE"
-                    )
-                )
-
-            cached_content_name = await self._get_or_create_context_cache(
-                system_prompt=system_prompt,
-                gemini_tools=gemini_tools,
-            )
-
-            thinking_config = self._resolve_thinking_config(kwargs)
-            config = self._build_generate_config(
-                cached_content_name=cached_content_name,
-                system_prompt=system_prompt,
-                gemini_tools=gemini_tools,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                tool_config=tool_config,
-                thinking_config=thinking_config,
+                kwargs=kwargs,
             )
 
             try:
@@ -1032,14 +1195,37 @@ class GeminiProvider(BaseProvider):
                     raise
 
             async for chunk in stream:
-                text_delta = ""
+                text_parts: List[str] = []
+                reasoning_parts: List[str] = []
+                chunk_thought_parts: List[Dict[str, Any]] = []
                 tool_calls: List[ToolCall] = []
                 if chunk.candidates:
                     c = chunk.candidates[0]
                     if c.content and c.content.parts:
                         for p in c.content.parts:
-                            if p.text:
-                                text_delta += p.text
+                            p_sig = _encode_thought_signature(getattr(p, "thought_signature", None))
+                            is_thought = bool(getattr(p, "thought", False))
+                            if is_thought:
+                                if p.text:
+                                    reasoning_parts.append(p.text)
+                                tp_entry: Dict[str, Any] = {"thought": True}
+                                if p.text is not None:
+                                    tp_entry["text"] = p.text
+                                if p_sig is not None:
+                                    tp_entry["thought_signature"] = p_sig
+                                chunk_thought_parts.append(tp_entry)
+                            else:
+                                if p.text:
+                                    text_parts.append(p.text)
+                                if not p.function_call and p_sig is not None:
+                                    nt_entry: Dict[str, Any] = {
+                                        "thought": False,
+                                        "thought_signature": p_sig,
+                                    }
+                                    if p.text is not None:
+                                        nt_entry["text"] = p.text
+                                    chunk_thought_parts.append(nt_entry)
+
                             if p.function_call:
                                 fn = p.function_call
                                 tool_calls.append(
@@ -1047,12 +1233,15 @@ class GeminiProvider(BaseProvider):
                                         id=f"call_{uuid.uuid4().hex[:8]}",
                                         name=fn.name,
                                         arguments=dict(fn.args) if fn.args else {},
+                                        thought_signature=p_sig,
                                     )
                                 )
 
                 yield StreamChunk(
-                    delta=text_delta,
+                    delta="".join(text_parts),
                     tool_calls=tool_calls if tool_calls else None,
+                    reasoning_delta="".join(reasoning_parts) or None,
+                    thought_parts=chunk_thought_parts or None,
                 )
 
             await self._on_success()

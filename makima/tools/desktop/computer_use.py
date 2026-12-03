@@ -8,7 +8,7 @@ grounding into a single tool invocation endpoint for autonomous GUI agents.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from makima.tools.desktop.input import (
     get_cursor_position,
@@ -56,16 +56,22 @@ logger = logging.getLogger(__name__)
     side_effect="Sends real mouse/keyboard input or captures the desktop; actions may change application state.",
 )
 def computer_use(
-    action: str,
+    action: Literal[
+        "click", "left_click", "double_click", "right_click", "middle_click", "mouse_move", "drag",
+        "type", "type_text", "key", "press_key", "hotkey", "scroll", "mouse_scroll", "screenshot",
+        "capture", "som", "set_of_marks", "annotate", "copy", "clipboard_copy", "paste",
+        "clipboard_paste", "cut", "clipboard_cut", "select_all", "selectall", "undo", "redo",
+        "cursor_position",
+    ],
     coordinate: list[int] | None = None,
     mark_id: int | None = None,
     text: str | None = None,
     key: str | None = None,
     keys: list[str] | None = None,
-    button: str = "left",
-    click_type: str = "single",
+    button: Literal["left", "right", "middle"] = "left",
+    click_type: Literal["single", "double", "triple"] = "single",
     clicks: int = 1,
-    direction: str = "vertical",
+    direction: Literal["vertical", "horizontal"] = "vertical",
     title_query: str | None = None,
     hwnd: int | None = None,
     auto_observe: bool = True,
@@ -190,11 +196,31 @@ def computer_use(
     elif act in ("som", "set_of_marks", "annotate"):
         return annotate_window_som(title_query=title_query, hwnd=hwnd)
 
-    elif act == "cursor_position":
-        return get_cursor_position()
+    # Clipboard & Editing Shortcuts
+    elif act in ("copy", "clipboard_copy"):
+        return keyboard_hotkey(keys=["ctrl", "c"])
+
+    elif act in ("paste", "clipboard_paste"):
+        return keyboard_hotkey(keys=["ctrl", "v"])
+
+    elif act in ("cut", "clipboard_cut"):
+        return keyboard_hotkey(keys=["ctrl", "x"])
+
+    elif act in ("select_all", "selectall"):
+        return keyboard_hotkey(keys=["ctrl", "a"])
+
+    elif act == "undo":
+        return keyboard_hotkey(keys=["ctrl", "z"])
+
+    elif act == "redo":
+        return keyboard_hotkey(keys=["ctrl", "y"])
 
     else:
         return {
             "success": False,
-            "error": f"Unknown computer_use action: '{action}'. Supported: click, double_click, right_click, middle_click, mouse_move, drag, type, key, hotkey, scroll, screenshot, som, cursor_position.",
+            "error": (
+                f"Unknown computer_use action: '{action}'. Supported: click, double_click, right_click, "
+                "middle_click, mouse_move, drag, type, key, hotkey, scroll, screenshot, som, "
+                "cursor_position, copy, paste, cut, select_all, undo, redo."
+            ),
         }

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from makima.provider.adapters.base import Message
 
@@ -27,6 +27,31 @@ except Exception:
     _TIKTOKEN_ENCODER = None
 
 
+def _content_to_text(content: Any) -> str:
+    """Extract plain text representation from string or multimodal content blocks."""
+    if not content:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                item_type = item.get("type", "")
+                if item_type == "text":
+                    parts.append(item.get("text", ""))
+                elif item_type == "image_url" or "image_url" in item:
+                    parts.append("[image_url]")
+                else:
+                    parts.append(f"[{item_type}]" if item_type else str(item))
+            else:
+                parts.append(str(item))
+        return " ".join(p for p in parts if p).strip()
+    return str(content)
+
+
 class TokenCounter:
     """
     Dynamic token counter supporting both native tiktoken BPE and
@@ -36,10 +61,15 @@ class TokenCounter:
     def __init__(self, use_tiktoken: bool = True):
         self.encoder = _TIKTOKEN_ENCODER if use_tiktoken else None
 
-    def count_text(self, text: Optional[str]) -> int:
-        """Counts or estimates the number of tokens in a text string."""
+    def count_text(self, text: Any) -> int:
+        """Counts or estimates the number of tokens in a text string or multimodal structure."""
         if not text:
             return 0
+
+        if not isinstance(text, str):
+            text = _content_to_text(text)
+            if not text:
+                return 0
 
         if self.encoder is not None:
             try:
@@ -215,6 +245,8 @@ class ContextCompressor:
             name=msg.name,
             tool_call_id=msg.tool_call_id,
             tool_calls=msg.tool_calls,
+            reasoning_content=getattr(msg, "reasoning_content", None),
+            thought_parts=getattr(msg, "thought_parts", None),
         )
 
     def needs_compression(

@@ -26,9 +26,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
-import psutil
-from watchdog.events import FileSystemEvent, FileSystemEventHandler
-from watchdog.observers import Observer
+try:
+    import psutil
+except ImportError:
+    psutil = None  # type: ignore
+
+try:
+    from watchdog.events import FileSystemEvent, FileSystemEventHandler
+    from watchdog.observers import Observer
+except ImportError:
+    class FileSystemEvent:  # type: ignore
+        event_type: str = ""
+        src_path: str = ""
+        is_directory: bool = False
+
+    class FileSystemEventHandler:  # type: ignore
+        pass
+
+    Observer = None  # type: ignore
 
 logger = logging.getLogger("makima.sentinel.event_daemon")
 
@@ -43,7 +58,13 @@ DEFAULT_RESOURCE_COOLDOWN_S = 900.0  # 15 min cooldown per offending process
 DEFAULT_DOWNLOAD_COOLDOWN_S = 180.0  # 3 min cooldown
 CLIPBOARD_CHECK_INTERVAL_S = 0.25  # 250ms check
 RESOURCE_CHECK_INTERVAL_S = 10.0  # 10s check
-BRAIN_URL = "http://127.0.0.1:8000"
+BRAIN_URL: Optional[str] = None
+
+
+def _get_brain_url() -> str:
+    """Resolve the active Makima brain HTTP base URL dynamically."""
+    from makima.config import resolve_brain_url
+    return resolve_brain_url(BRAIN_URL)
 
 # Target extensions for download monitoring
 ARCHIVE_EXTENSIONS = {
@@ -453,7 +474,11 @@ class _DownloadsEventHandler(FileSystemEventHandler):
         except Exception as exc:
             logger.debug("Failed to dispatch file alert for %s: %s", path, exc)
         finally:
-            threading.Timer(30.0, lambda: self._recently_handled.discard(str(path))).start()
+            def _release_recent() -> None:
+                with self._lock:
+                    self._recently_handled.discard(str(path))
+
+            threading.Timer(30.0, _release_recent).start()
 
     def on_created(self, event: FileSystemEvent) -> None:
         if not event.is_directory:
@@ -1047,7 +1072,8 @@ class SentinelEventDaemon:
                     "session_id": "sentinel_auto_fix",
                 }
                 client = get_shared_sync_client()
-                client.post(f"{BRAIN_URL}/api/chat", json=payload, timeout=15.0)
+                brain_url = _get_brain_url()
+                client.post(f"{brain_url}/api/chat", json=payload, timeout=15.0)
             except Exception as exc:
                 logger.debug("Listening Devil brain handoff notice: %s", exc)
 

@@ -19,6 +19,18 @@ from makima.tools.registry import tool
 logger = logging.getLogger(__name__)
 
 
+def _verify_set_volume_postcondition(result: Any, arguments: dict[str, Any]) -> bool:
+    """Verify the returned hardware reading matches the requested volume."""
+    if not isinstance(result, dict) or result.get("success") is not True:
+        return False
+    try:
+        requested = max(0.0, min(100.0, float(arguments["percent"])))
+        actual = float(result["volume_percent"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return abs(actual - requested) <= 1.0
+
+
 @contextmanager
 def _com_initialized():
     """Context manager to ensure COM is initialized in current thread."""
@@ -49,6 +61,11 @@ def _com_initialized():
     avoid_when=["The user asks to change volume or mute state; use set_volume or toggle_mute respectively."],
     examples=["Check the current master volume."],
     side_effect="Read-only; does not change audio settings.",
+    domain="system_audio",
+    action="read",
+    target="master_volume",
+    read_only=True,
+    idempotent=True,
 )
 def get_volume() -> Dict[str, Any]:
     """
@@ -86,6 +103,12 @@ def get_volume() -> Dict[str, Any]:
     avoid_when=["The user asks to pause/stop/resume a track; use control_media.","The user asks only whether audio is muted or what the current volume is; use get_volume."],
     examples=["Set system volume to 40 percent.","Lower volume to 25 percent."],
     side_effect="Changes system-wide output volume.",
+    domain="system_audio",
+    action="update",
+    target="master_volume",
+    idempotent=True,
+    postconditions=["The returned volume_percent reflects the applied level."],
+    postcondition_verifier=_verify_set_volume_postcondition,
 )
 def set_volume(percent: float) -> Dict[str, Any]:
     """
@@ -127,6 +150,11 @@ def set_volume(percent: float) -> Dict[str, Any]:
     avoid_when=["The user specifies an exact volume percentage; use set_volume.","The user asks to stop/pause a song or video; use control_media."],
     examples=["Mute system audio.","Unmute the speakers."],
     side_effect="Changes system-wide mute state.",
+    domain="system_audio",
+    action="toggle",
+    target="mute_state",
+    idempotent=False,
+    postconditions=["The returned is_muted value reflects the new mute state."],
 )
 def toggle_mute() -> Dict[str, Any]:
     """

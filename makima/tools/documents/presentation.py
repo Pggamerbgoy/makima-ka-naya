@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
     name="create_powerpoint",
     description="Creates a modern 16:9 widescreen PowerPoint presentation (.pptx) with title slide, content slides, formatted bullet points, and speaker notes.",
     tags=["documents", "powerpoint", "presentation", "office"],
+    purpose="Generate 16:9 PowerPoint (.pptx) decks with title, bullet slides, and notes.",
+    capabilities=["Widescreen slide deck generation inside workspace"],
+    use_when=["Creating presentation slides (.pptx) from structured notes or outlines"],
 )
 def create_powerpoint(
     file_path: str,
@@ -146,6 +149,9 @@ def create_powerpoint(
     name="read_powerpoint",
     description="Reads a PowerPoint presentation (.pptx) into a structured summary of slides, titles, bullet contents, and speaker notes.",
     tags=["documents", "powerpoint", "presentation", "office"],
+    purpose="Extract slide titles, bullets, and speaker notes from .pptx presentations.",
+    capabilities=["Structured PowerPoint slide deck reading"],
+    use_when=["Summarizing or extracting content from an existing .pptx presentation"],
 )
 def read_powerpoint(file_path: str) -> Dict[str, Any]:
     """

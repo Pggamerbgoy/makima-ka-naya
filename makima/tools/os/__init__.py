@@ -9,8 +9,15 @@ from makima.tools.os.app_opener import (
     terminate_application,
 )
 from makima.tools.os.apps import launch_app
-from makima.tools.os.notifications import show_desktop_notification
+try:
+    from makima.tools.os.notifications import show_desktop_notification
+except Exception:
+    # Toast support is optional; process/window/system tools must remain usable
+    # when a WinRT toast dependency is unavailable or incompatible.
+    show_desktop_notification = None  # type: ignore[assignment]
 from makima.tools.os.processes import (
+    find_process_by_port,
+    free_port,
     get_process_info,
     list_processes,
     terminate_process,
@@ -21,18 +28,22 @@ from makima.tools.os.windows import (
     list_open_windows,
     maximize_window,
     minimize_window,
+    snap_window,
 )
 
 __all__ = [
-    # Process tools
+    # Process & Network tools
     "list_processes",
     "get_process_info",
     "terminate_process",
+    "find_process_by_port",
+    "free_port",
     # Window tools
     "list_open_windows",
     "focus_window",
     "minimize_window",
     "maximize_window",
+    "snap_window",
     # Application tools
     "launch_app",
     "launch_application",

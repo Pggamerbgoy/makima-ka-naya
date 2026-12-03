@@ -7,6 +7,7 @@ Zero-Cost Guarantee: Zero mandatory paid keys. Operates natively with free tiers
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -72,6 +73,105 @@ class OpenAICompatibleProvider(BaseProvider):
             )
         return self._client
 
+    def _supports_reasoning_replay(self) -> bool:
+        """
+        Determines whether the target OpenAI-compatible endpoint accepts `reasoning_content`
+        in assistant message history during multi-step tool calling (DeepSeek, DashScope, etc.).
+        Strict endpoints (api.openai.com, api.groq.com standard) reject unknown assistant keys.
+        """
+        base_l = (self.config.base_url or "").lower()
+        model_l = (self.config.model or "").lower()
+        if any(k in base_l for k in ("deepseek", "dashscope", "openrouter", "localhost", "127.0.0.1")) or self.config.adapter == "ollama":
+            return True
+        if any(k in model_l for k in ("reasoner", "r1", "qwq", "thinking", "nemotron")):
+            return True
+        return False
+
+    def _supports_strict_tool_schemas(self) -> bool:
+        """
+        Returns True only when the target backend natively supports OpenAI Strict
+        Structured Outputs (`strict: True` and nullable `type: [T, "null"]`).
+        """
+        adapter_l = (self.config.adapter or "").lower()
+        if adapter_l == "ollama":
+            return False
+        base_l = (self.config.base_url or "").lower()
+        model_l = (self.config.model or "").lower()
+        if not base_l or any(
+            host in base_l
+            for host in ("api.openai.com", "openai.azure.com", ".cognitiveservices.azure.com")
+        ):
+            return adapter_l == "openai"
+        if "openrouter" in base_l:
+            return model_l.startswith("openai/") or bool(
+                re.search(r"(?:^|[/:-])(?:gpt-4o|gpt-4\.1|gpt-5|o[134])(?:$|[-:])", model_l)
+            )
+        return False
+
+    @staticmethod
+    def _is_reasoning_effort_model(model_name: str) -> bool:
+        model_l = (model_name or "").lower()
+        if any(
+            token in model_l
+            for token in (
+                "gpt-oss",
+                "qwen3",
+                "qwq",
+                "deepseek-r1",
+                "reasoner",
+                "thinking",
+                "nemotron",
+            )
+        ):
+            return True
+        return bool(re.search(r"(?:^|[/:-])o[134](?:$|[-:])", model_l))
+
+    REASONING_MIN_MAX_TOKENS: int = 4096
+
+    def _is_reasoning_model(self, extra_kwargs: Optional[Dict[str, Any]] = None) -> bool:
+        """Determines whether the model or current invocation has reasoning enabled."""
+        if extra_kwargs and extra_kwargs.get("enable_thinking"):
+            return True
+        model_name = self.config.model or ""
+        if self._is_reasoning_effort_model(model_name):
+            return True
+        model_l = model_name.lower()
+        if any(token in model_l for token in ("reasoner", "r1", "qwq", "thinking", "gpt-oss", "qwen3", "nemotron")):
+            return True
+        return False
+
+    def _resolve_effective_max_tokens(
+        self,
+        max_tokens: Optional[int],
+        extra_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Optional[int]:
+        """
+        Ensures reasoning-enabled models receive an effective completion token floor of at least
+        4096 tokens when max_tokens is unspecified or set too low, preventing completion starvation
+        (finish_reason='length').
+        """
+        if self._is_reasoning_model(extra_kwargs):
+            if max_tokens is None or max_tokens < self.REASONING_MIN_MAX_TOKENS:
+                return self.REASONING_MIN_MAX_TOKENS
+        return max_tokens
+
+    @staticmethod
+    def _extract_reasoning(obj: Any) -> Optional[str]:
+        """Extracts reasoning_content or reasoning string from OpenAI SDK message/delta objects."""
+        if obj is None:
+            return None
+        for attr in ("reasoning_content", "reasoning"):
+            val = getattr(obj, attr, None)
+            if isinstance(val, str) and val:
+                return val
+        extra = getattr(obj, "model_extra", None)
+        if isinstance(extra, dict):
+            for attr in ("reasoning_content", "reasoning"):
+                val = extra.get(attr)
+                if isinstance(val, str) and val:
+                    return val
+        return None
+
     def _format_messages(
         self,
         messages: List[Message],
@@ -82,6 +182,7 @@ class OpenAICompatibleProvider(BaseProvider):
             messages=messages,
             system_prompt=system_prompt,
             strategy=self.cache_strategy,
+            include_reasoning=self._supports_reasoning_replay(),
         )
 
     def _format_tools(self, tools: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
@@ -90,6 +191,22 @@ class OpenAICompatibleProvider(BaseProvider):
             tools=tools,
             strategy=self.cache_strategy,
         )
+
+    def _apply_thinking_kwargs(self, call_kwargs: Dict[str, Any], extra_kwargs: Dict[str, Any]) -> None:
+        """Propagates optional enable_thinking controls consistently across generate() and stream()."""
+        enable_thinking = extra_kwargs.pop("enable_thinking", None)
+        if enable_thinking is None:
+            return
+        base_lower = (self.config.base_url or "").lower()
+        existing_extra = call_kwargs.get("extra_body")
+        extra_body: Dict[str, Any] = dict(existing_extra) if isinstance(existing_extra, dict) else {}
+        if "dashscope" in base_lower:
+            extra_body["enable_thinking"] = bool(enable_thinking)
+        elif ("groq" in base_lower or "openrouter" in base_lower) and self._is_reasoning_effort_model(self.config.model):
+            if enable_thinking:
+                extra_body["reasoning_effort"] = "medium"
+        if extra_body:
+            call_kwargs["extra_body"] = extra_body
 
     async def generate(
         self,
@@ -113,8 +230,9 @@ class OpenAICompatibleProvider(BaseProvider):
                 "messages": formatted_messages,
                 "temperature": temperature,
             }
-            if max_tokens:
-                call_kwargs["max_tokens"] = max_tokens
+            effective_max_tokens = self._resolve_effective_max_tokens(max_tokens, kwargs)
+            if effective_max_tokens is not None:
+                call_kwargs["max_tokens"] = effective_max_tokens
             if formatted_tools:
                 call_kwargs["tools"] = formatted_tools
             if kwargs.get("tool_choice"):
@@ -122,49 +240,48 @@ class OpenAICompatibleProvider(BaseProvider):
             elif kwargs.get("force_synthesis"):
                 call_kwargs["tool_choice"] = "none"
 
-            enable_thinking = kwargs.pop("enable_thinking", None)
-            if enable_thinking is not None:
-                base_lower = (self.config.base_url or "").lower()
-                if "dashscope" in base_lower:
-                    call_kwargs["extra_body"] = {
-                        "enable_thinking": bool(enable_thinking)
-                    }
-                elif "groq" in base_lower or "openrouter" in base_lower:
-                    if enable_thinking:
-                        call_kwargs["extra_body"] = {"reasoning_effort": "medium"}
+            self._apply_thinking_kwargs(call_kwargs, kwargs)
 
             response = await client.chat.completions.create(**call_kwargs)
             elapsed_ms = (time.monotonic() - start_time) * 1000.0
+            choices = getattr(response, "choices", None)
+            if not choices:
+                raise ValueError(
+                    f"Provider '{self.name}' ({self.config.model}) returned empty choices."
+                )
             await self._on_success()
 
-            choice = response.choices[0]
-            content = choice.message.content
-            if not content:
-                reasoning = getattr(choice.message, "reasoning_content", None)
-                if not reasoning and hasattr(choice.message, "model_extra") and isinstance(choice.message.model_extra, dict):
-                    reasoning = choice.message.model_extra.get("reasoning_content")
-                if reasoning and isinstance(reasoning, str) and reasoning.strip():
-                    content = reasoning.strip()
+            choice = choices[0]
+            message = getattr(choice, "message", None)
+            content = getattr(message, "content", None) if message is not None else None
+            reasoning = self._extract_reasoning(message)
             tool_calls: List[ToolCall] = []
 
-            if choice.message.tool_calls:
-                for tc in choice.message.tool_calls:
+            if message is not None and getattr(message, "tool_calls", None):
+                for tc in message.tool_calls:
+                    fn = getattr(tc, "function", None)
+                    raw_args = getattr(fn, "arguments", None) if fn is not None else None
                     args: Dict[str, Any] = {}
-                    if tc.function.arguments:
+                    if raw_args:
                         try:
-                            args = json.loads(tc.function.arguments)
+                            args = json.loads(raw_args)
                         except json.JSONDecodeError:
-                            args = {"raw_arguments": tc.function.arguments}
+                            args = {"raw_arguments": raw_args}
                     tool_calls.append(
                         ToolCall(
-                            id=tc.id,
-                            name=tc.function.name,
+                            id=getattr(tc, "id", None) or f"call_{len(tool_calls)}",
+                            name=getattr(fn, "name", "") or "",
                             arguments=args,
                         )
                     )
 
+            # Only fall back to reasoning text as visible content when there is no
+            # answer content AND no tool calls (so reasoning never masquerades as final answer).
+            if not content and not tool_calls and reasoning and reasoning.strip():
+                content = reasoning.strip()
+
             usage = None
-            if response.usage:
+            if getattr(response, "usage", None):
                 cached_tokens = self.cache_manager.extract_cached_tokens(response)
                 p_tok = getattr(response.usage, "prompt_tokens", 0) or 0
                 c_tok = getattr(response.usage, "completion_tokens", 0) or 0
@@ -184,11 +301,12 @@ class OpenAICompatibleProvider(BaseProvider):
             return ProviderResponse(
                 content=content,
                 tool_calls=tool_calls,
-                finish_reason=choice.finish_reason or "stop",
+                finish_reason=getattr(choice, "finish_reason", None) or "stop",
                 usage=usage,
                 model=self.config.model,
                 latency_ms=elapsed_ms,
                 raw=response,
+                reasoning_content=reasoning,
             )
 
         except Exception as e:
@@ -216,14 +334,17 @@ class OpenAICompatibleProvider(BaseProvider):
                 "temperature": temperature,
                 "stream": True,
             }
-            if max_tokens:
-                call_kwargs["max_tokens"] = max_tokens
+            effective_max_tokens = self._resolve_effective_max_tokens(max_tokens, kwargs)
+            if effective_max_tokens is not None:
+                call_kwargs["max_tokens"] = effective_max_tokens
             if formatted_tools:
                 call_kwargs["tools"] = formatted_tools
             if kwargs.get("tool_choice"):
                 call_kwargs["tool_choice"] = kwargs["tool_choice"]
             elif kwargs.get("force_synthesis"):
                 call_kwargs["tool_choice"] = "none"
+
+            self._apply_thinking_kwargs(call_kwargs, kwargs)
 
             base_l = (self.config.base_url or "").lower()
             if any(k in base_l for k in ("openai.com", "openrouter.ai", "groq.com", "deepseek.com")):
@@ -233,26 +354,26 @@ class OpenAICompatibleProvider(BaseProvider):
             # Function call IDs, names, and JSON arguments arrive across multiple
             # delta chunks. Accumulate them instead of silently dropping tool calls.
             pending_tool_calls: Dict[int, Dict[str, str]] = {}
-            last_finish_reason: Optional[str] = None
 
             async for chunk in stream_resp:
-                if hasattr(chunk, "usage") and chunk.usage:
-                    c_tok = self.cache_manager.extract_cached_tokens(chunk.usage)
-                    p_tok = getattr(chunk.usage, "prompt_tokens", 0) or 0
+                usage_obj = getattr(chunk, "usage", None)
+                if usage_obj:
+                    c_tok = self.cache_manager.extract_cached_tokens(usage_obj)
+                    p_tok = getattr(usage_obj, "prompt_tokens", 0) or 0
                     self.cache_manager.record_usage(
                         model=self.config.model,
                         prompt_tokens=p_tok,
                         cached_tokens=c_tok,
                     )
 
-                if not chunk.choices:
+                choices = getattr(chunk, "choices", None)
+                if not choices:
                     continue
-                choice = chunk.choices[0]
+                choice = choices[0]
                 delta = getattr(choice, "delta", None)
                 delta_text = getattr(delta, "content", None) or ""
+                delta_reasoning = self._extract_reasoning(delta)
                 finish_reason = getattr(choice, "finish_reason", None)
-                if finish_reason:
-                    last_finish_reason = str(finish_reason)
 
                 for tool_delta in (getattr(delta, "tool_calls", None) or []):
                     raw_index = getattr(tool_delta, "index", None)
@@ -278,6 +399,7 @@ class OpenAICompatibleProvider(BaseProvider):
                 yield StreamChunk(
                     delta=delta_text,
                     finish_reason=finish_reason,
+                    reasoning_delta=delta_reasoning,
                 )
 
             if pending_tool_calls:

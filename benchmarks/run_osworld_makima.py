@@ -52,7 +52,6 @@ def _daytona_preflight() -> tuple[bool, dict[str, Any]]:
             "error": f"Daytona sandbox process preflight failed: {type(exc).__name__}: {exc}",
             "hint": "Verify DAYTONA_SANDBOX_ID and that the sandbox is started with the OSWorld VM/GUI bridge.",
         }
-from pathlib import Path
 
 from benchmarks.osworld_makima import MakimaOSWorldAgent
 from makima.core.engine import HermesAgentEngine

@@ -23,7 +23,6 @@ from makima.tools.filesystem.safe_io import (
     get_workspace_dir,
     resolve_safe_path,
 )
-from makima.tools.registry import tool
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +200,43 @@ class SagaRollbackManager:
                 except Exception as exc:
                     logger.warning("Could not read snapshot metadata '%s': %s", meta_file, exc)
 
+    @staticmethod
+    def _validate_snapshot_id(snapshot_id: str) -> str:
+        """Reject path-like snapshot IDs before building metadata or payload paths."""
+        value = str(snapshot_id or "")
+        if (
+            not value
+            or value in {".", ".."}
+            or "/" in value
+            or "\\" in value
+            or "\x00" in value
+        ):
+            raise ValueError("Invalid snapshot ID")
+        return value
+
+    def _snapshot_belongs_to_workspace(self, info: SnapshotInfo) -> bool:
+        """Ensure cached/on-disk metadata belongs to this manager's active roots."""
+        try:
+            workspace = self.workspace_dir.resolve()
+            target = Path(info.absolute_path).resolve()
+            if not target.is_relative_to(workspace):
+                return False
+            expected_relative = str(target.relative_to(workspace)).replace("\\", "/")
+            if info.file_path.replace("\\", "/") != expected_relative:
+                return False
+            if info.file_existed:
+                payload_path = (
+                    Path(info.snapshot_path)
+                    if info.snapshot_path
+                    else self.snapshots_dir / f"{self._validate_snapshot_id(info.snapshot_id)}.snap"
+                )
+                payload = payload_path.resolve()
+                if payload.parent != self.snapshots_dir.resolve():
+                    return False
+            return True
+        except (OSError, ValueError, RuntimeError):
+            return False
+
     def list_snapshots(
         self,
         file_path: Optional[Path | str] = None,
@@ -216,7 +252,23 @@ class SagaRollbackManager:
         """
         with self._lock:
             self._sync_snapshots_from_disk()
-            items = list(self._cache.values())
+            current_workspace = self.workspace_dir.resolve()
+            current_snapshots_dir = self.snapshots_dir.resolve()
+            items = []
+            for snapshot in self._cache.values():
+                # The singleton can serve multiple temporary/workspace roots.
+                # Never leak stale cache entries from another root into the
+                # active workspace's rollback listing.
+                snapshot_path = Path(snapshot.snapshot_path).resolve() if snapshot.snapshot_path else None
+                belongs_to_root = (
+                    snapshot_path is not None
+                    and snapshot_path.parent == current_snapshots_dir
+                ) or (
+                    snapshot_path is None
+                    and Path(snapshot.absolute_path).resolve().is_relative_to(current_workspace)
+                )
+                if belongs_to_root:
+                    items.append(snapshot)
 
         if file_path is not None:
             resolved = resolve_safe_path(file_path, self.workspace_dir)
@@ -231,15 +283,19 @@ class SagaRollbackManager:
 
     def get_snapshot(self, snapshot_id: str) -> Optional[SnapshotInfo]:
         """Fetch a specific snapshot by its unique ID."""
+        snapshot_id = self._validate_snapshot_id(snapshot_id)
         with self._lock:
             if snapshot_id in self._cache:
-                return self._cache[snapshot_id]
+                info = self._cache[snapshot_id]
+                return info if self._snapshot_belongs_to_workspace(info) else None
 
             meta_file = self.snapshots_dir / f"{snapshot_id}.json"
             if meta_file.is_file():
                 try:
                     raw = json.loads(meta_file.read_text(encoding="utf-8"))
                     info = SnapshotInfo.from_dict(raw)
+                    if not self._snapshot_belongs_to_workspace(info):
+                        return None
                     self._cache[snapshot_id] = info
                     return info
                 except Exception as exc:
@@ -288,7 +344,8 @@ class SagaRollbackManager:
             else:
                 candidates = [
                     s for s in self._cache.values()
-                    if s.file_path == rel_path or Path(s.absolute_path).resolve() == resolved
+                    if self._snapshot_belongs_to_workspace(s)
+                    and (s.file_path == rel_path or Path(s.absolute_path).resolve() == resolved)
                 ]
                 if not candidates:
                     raise FileNotFoundError(
@@ -368,11 +425,6 @@ class SagaRollbackManager:
 # Registered Rollback Tool
 # ---------------------------------------------------------------------------
 
-@tool(
-    name="rollback_file",
-    description="Restores a file to its previous state using an automatic SAGA snapshot.",
-    tags=["filesystem", "rollback", "saga"],
-)
 def rollback_file(file_path: str, snapshot_id: Optional[str] = None) -> str:
     """
     Restores a file to its previous state using an automatic SAGA snapshot.

@@ -400,38 +400,41 @@ async def test_custom_schema_set_does_not_borrow_parallel_safety_from_global_reg
     reg = get_registry()
     reg.register(global_read, name=unique_a, parallel_safe=True)
     reg.register(global_read, name=unique_b, parallel_safe=True)
+    try:
+        active = 0
+        max_active = 0
 
-    active = 0
-    max_active = 0
+        async def custom_executor(name: str, _args: dict[str, Any]) -> dict[str, bool]:
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+            return {"tool": name}
 
-    async def custom_executor(name: str, _args: dict[str, Any]) -> dict[str, bool]:
-        nonlocal active, max_active
-        active += 1
-        max_active = max(max_active, active)
-        await asyncio.sleep(0.02)
-        active -= 1
-        return {"tool": name}
+        router = QueueRouter([
+            ProviderResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(id="parallel-a", name=unique_a, arguments={}),
+                    ToolCall(id="parallel-b", name=unique_b, arguments={}),
+                ],
+                finish_reason="tool_calls",
+                model="mock",
+            ),
+            ProviderResponse(content="Done.", finish_reason="stop", model="mock"),
+        ])
+        engine = HermesAgentEngine(router=router, enable_implicit_learning=False)
+        await engine.run(
+            prompt="Run the two custom actions",
+            tools=[schema(unique_a, "Custom action A."), schema(unique_b, "Custom action B.")],
+            tool_executor=custom_executor,
+        )
 
-    router = QueueRouter([
-        ProviderResponse(
-            content="",
-            tool_calls=[
-                ToolCall(id="parallel-a", name=unique_a, arguments={}),
-                ToolCall(id="parallel-b", name=unique_b, arguments={}),
-            ],
-            finish_reason="tool_calls",
-            model="mock",
-        ),
-        ProviderResponse(content="Done.", finish_reason="stop", model="mock"),
-    ])
-    engine = HermesAgentEngine(router=router, enable_implicit_learning=False)
-    await engine.run(
-        prompt="Run the two custom actions",
-        tools=[schema(unique_a, "Custom action A."), schema(unique_b, "Custom action B.")],
-        tool_executor=custom_executor,
-    )
-
-    assert max_active == 1, "A raw schema list has no safety metadata; calls must be serialized."
+        assert max_active == 1, "A raw schema list has no safety metadata; calls must be serialized."
+    finally:
+        reg.unregister(unique_a)
+        reg.unregister(unique_b)
 
 
 
@@ -649,6 +652,74 @@ async def test_fallback_tool_schema_is_hidden_only_when_primary_is_available() -
     )
     fallback_schemas = disabled_primary_gateway.get_schemas()
     assert [item["function"]["name"] for item in fallback_schemas] == ["fallback_lookup"]
+
+
+@pytest.mark.asyncio
+async def test_consolidated_aliases_are_hidden_but_remain_callable() -> None:
+    registry = ToolRegistry(name="consolidated-alias-test")
+
+    def web_search(query: str) -> dict[str, str]:
+        return {"tool": "web_search", "query": query}
+
+    def search_web(query: str) -> dict[str, str]:
+        return {"tool": "search_web", "query": query}
+
+    def fetch_page(url: str) -> dict[str, str]:
+        return {"tool": "fetch_page", "url": url}
+
+    def fetch_web_page(url: str) -> dict[str, str]:
+        return {"tool": "fetch_web_page", "url": url}
+
+    def launch_application(app_name: str) -> dict[str, str]:
+        return {"tool": "launch_application", "app_name": app_name}
+
+    def launch_app(app_name: str) -> dict[str, str]:
+        return {"tool": "launch_app", "app_name": app_name}
+
+    registry.register(web_search, name="web_search", tags=["web", "search"])
+    registry.register(
+        search_web,
+        name="search_web",
+        tags=["web", "search"],
+        fallback_for="web_search",
+    )
+    registry.register(fetch_page, name="fetch_page", tags=["web", "fetch"])
+    registry.register(
+        fetch_web_page,
+        name="fetch_web_page",
+        tags=["web", "fetch"],
+        fallback_for="fetch_page",
+    )
+    registry.register(
+        launch_application,
+        name="launch_application",
+        tags=["os", "apps"],
+    )
+    registry.register(
+        launch_app,
+        name="launch_app",
+        tags=["os", "apps"],
+        fallback_for="launch_application",
+    )
+
+    primary_names = {item["function"]["name"] for item in registry.get_schemas()}
+    assert primary_names == {"web_search", "fetch_page", "launch_application"}
+
+    all_names = {item["function"]["name"] for item in registry.get_all_schemas()}
+    assert {"search_web", "fetch_web_page", "launch_app"}.issubset(all_names)
+
+    assert await registry.execute("search_web", {"query": "Makima"}) == {
+        "tool": "search_web",
+        "query": "Makima",
+    }
+    assert await registry.execute("fetch_web_page", {"url": "https://example.com"}) == {
+        "tool": "fetch_web_page",
+        "url": "https://example.com",
+    }
+    assert await registry.execute("launch_app", {"app_name": "notepad"}) == {
+        "tool": "launch_app",
+        "app_name": "notepad",
+    }
 
 
 
@@ -969,3 +1040,183 @@ async def test_task_scoped_live_backend_cannot_leak_into_text_fallback() -> None
     )
     assert response.content == "response from gemini_live"
     assert attempted == ["gemini_live"]
+
+
+@pytest.mark.asyncio
+async def test_multi_intent_shortlist_expands_above_single_intent_floor() -> None:
+    from makima.config import ToolSelectionConfig
+
+    cfg = ToolSelectionConfig(
+        enabled=True,
+        high_confidence_candidates=4,
+        medium_confidence_candidates=8,
+        minimum_candidates=4,
+        per_intent_candidates=2,
+        max_candidates=16,
+        minimum_similarity=0.1,
+        llm_intent_decomposition=False,
+    )
+    all_schemas = [schema("close_application", "Close a desktop application.")] + [
+        schema(f"utility_{i:02d}", f"Utility capability {i}.") for i in range(25)
+    ]
+    selector = ToolSelectionService(cfg, embedding_factory=lambda _m: DirectionalEmbedding())
+
+    single = await selector.select_schemas(all_schemas, "close application")
+    multi = await selector.select_schemas(all_schemas, "close application and utility capability")
+
+    assert single is not None and len(single) == 4
+    assert multi is not None and len(multi) >= 8
+    assert len(multi) > len(single)
+
+
+def test_schema_views_preserves_long_description_capabilities_and_individual_synthetic_intents() -> None:
+    from makima.tools.selection import _schema_views
+
+    long_desc = (
+        "HEAD_TOKEN Navigate pages interactively. "
+        + ("padding words " * 35)
+        + " MIDDLE_MARKER click forms and inspect tables. "
+        + ("padding words " * 35)
+        + " TAIL_MARKER extract final rendered HTML."
+    )
+    assert len(long_desc) > 1100
+    meta = SimpleNamespace(
+        purpose="Interact with dynamic websites and verify rendered controls.",
+        capabilities=["Navigate URLs and click controls.", "Extract rendered text safely."],
+        use_when=["Task requires live website navigation."],
+        avoid_when=["Task asks only about native desktop apps."],
+        examples=["Open an online store page and check price."],
+        tags=["web", "browser"],
+    )
+    s = {
+        "type": "function",
+        "function": {
+            "name": "browser_interact",
+            "description": long_desc,
+            "parameters": {
+                "type": "object",
+                "properties": {"action": {"type": "string"}, "url": {"type": "string"}},
+            },
+        },
+    }
+    synthetics = [
+        "naye file me data save karo",
+        "website kholo aur price check karo",
+        "inspect rendered page elements",
+    ]
+    views = _schema_views(s, {"browser_interact": meta}, synthetics)
+
+    assert len(views) >= 7
+    assert any("HEAD_TOKEN" in v for v in views)
+    assert any("MIDDLE_MARKER" in v for v in views)
+    assert any("TAIL_MARKER" in v for v in views)
+    assert any("browser interact parameters: action, url" in v for v in views)
+    # Synthetic phrases stay isolated as individual views (not concatenated into one string).
+    for phrase in synthetics:
+        assert phrase in views
+
+
+def test_allocate_per_intent_slots_visits_every_sub_intent_without_early_return() -> None:
+    # 4 intents x 8 tools: each sub-intent distinctly peaks on tool idx 0, 2, 4, 6.
+    per_intent = [
+        [0.95, 0.90, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10],
+        [0.10, 0.10, 0.92, 0.20, 0.10, 0.10, 0.10, 0.10],
+        [0.10, 0.10, 0.10, 0.10, 0.91, 0.20, 0.10, 0.10],
+        [0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.89, 0.20],
+    ]
+    chosen = ToolSelectionService._allocate_per_intent_slots(
+        per_intent,
+        schema_count=8,
+        selected_count=4,
+        minimum_similarity=0.5,
+        per_intent_quota=1,
+    )
+    assert chosen == {0, 2, 4, 6}
+
+
+def test_hybrid_bm25_rescues_inflected_terms_while_preserving_fail_open() -> None:
+    class ZeroDenseEmbedding:
+        def embed(self, texts: Iterable[str]) -> List[List[float]]:
+            return [[1.0, 0.0] if str(t).startswith("User request") else [0.0, 1.0] for t in texts]
+
+    schemas = [
+        schema("control_media", "Pause or resume audio playback."),
+        schema("read_file", "Read plain text, Markdown, YAML, JSON, and config files safely."),
+    ]
+    meta = {
+        "read_file": SimpleNamespace(
+            purpose="Read plain text, Markdown, YAML, JSON, and config files.",
+            capabilities=["Inspect text and YAML config files"],
+            use_when=["Reading config.yaml or text files"],
+            tags=["filesystem", "read"],
+            examples=["JSON file ka content padh lo"],
+        )
+    }
+
+    hybrid_selector = ToolSelectionService(
+        SimpleNamespace(enabled=True, embedding_model="test"),
+        embedding_factory=lambda _m: ZeroDenseEmbedding(),
+    )
+    _, scores = hybrid_selector._score_schemas(
+        schemas,
+        ["config.yaml padho"],
+        meta,
+        use_lexical_hybrid=True,
+    )
+    assert scores[1] > scores[0]
+    assert scores[0] == 0.0  # Unrelated query overlap stays 0 so fail-open threshold remains exact.
+
+    _, unrelated_scores = hybrid_selector._score_schemas(
+        schemas,
+        ["completely unrelated phrase"],
+        meta,
+        use_lexical_hybrid=True,
+    )
+    assert max(unrelated_scores) == 0.0
+
+
+def test_decompose_intents_heuristic_splits_punct_and_conjunctions_without_breaking_genitives() -> None:
+    intents = ToolSelectionService.decompose_intents_heuristic(
+        "Current user request: Makima_v2 ke last 5 commits, git status + git diff; save output"
+    )
+    assert len(intents) == 5
+    assert intents[0] == "Makima_v2 ke last 5 commits, git status + git diff; save output"
+    assert "Makima_v2 ke last 5 commits" in intents
+    assert "git status" in intents
+    assert "git diff" in intents
+    assert "save output" in intents
+
+
+@pytest.mark.asyncio
+async def test_always_loaded_core_metadata_stays_warm_without_violating_scope_or_budget() -> None:
+    from makima.config import ToolSelectionConfig
+
+    cfg = ToolSelectionConfig(
+        enabled=True,
+        high_confidence_candidates=5,
+        medium_confidence_candidates=5,
+        minimum_candidates=5,
+        per_intent_candidates=2,
+        max_candidates=6,
+        minimum_similarity=0.1,
+        llm_intent_decomposition=False,
+    )
+    schemas = [schema("close_application", "Close a desktop application.")] + [
+        schema(f"tail_tool_{i:02d}", f"Tail capability {i}.") for i in range(10)
+    ]
+    meta = {
+        "tail_tool_09": SimpleNamespace(always_loaded=True),
+        "excluded_secret_tool": SimpleNamespace(always_loaded=True),
+    }
+    selector = ToolSelectionService(cfg, embedding_factory=lambda _m: DirectionalEmbedding())
+
+    selected = await selector.select_schemas(
+        schemas,
+        "close application and tail capability",
+        tool_metadata=meta,
+    )
+    selected_names = [s["function"]["name"] for s in (selected or [])]
+    assert len(selected_names) <= cfg.max_candidates
+    assert "tail_tool_09" in selected_names
+    assert "close_application" in selected_names
+    assert "excluded_secret_tool" not in selected_names

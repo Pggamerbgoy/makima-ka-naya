@@ -11,23 +11,28 @@ export interface ModelPickerProps {
 
 const PROVIDER_NAMES: Record<string, string> = {
   gemini: 'Google Gemini',
-  groq: 'Groq (Ultra-Fast)',
+  groq: 'Groq',
   ollama: 'Ollama (Local)',
   openrouter: 'OpenRouter',
   openai: 'OpenAI Compatible',
-  dashscope: 'Alibaba DashScope (Qwen)',
+  dashscope: 'DashScope (Qwen)',
 };
 
-export function ModelPicker({ backends, activeBackend, onSelect, disabled = false }: ModelPickerProps) {
+export function ModelPicker({
+  backends,
+  activeBackend,
+  onSelect,
+  disabled = false,
+}: ModelPickerProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const containerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
 
-  // Close when clicking outside container
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) return undefined;
     const handlePointerDown = (event: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
         setIsOpen(false);
@@ -37,32 +42,44 @@ export function ModelPicker({ backends, activeBackend, onSelect, disabled = fals
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, [isOpen]);
 
-  // Focus search input on open, and handle Escape key to close & refocus trigger
   useEffect(() => {
-    if (isOpen) {
-      const timer = window.setTimeout(() => searchInputRef.current?.focus(), 50);
-      const handleKeyDown = (event: KeyboardEvent) => {
-        if (event.key === 'Escape') {
-          event.preventDefault();
-          setIsOpen(false);
-          triggerRef.current?.focus();
-        }
-      };
-      window.addEventListener('keydown', handleKeyDown);
-      return () => {
-        window.clearTimeout(timer);
-        window.removeEventListener('keydown', handleKeyDown);
-      };
-    }
+    if (!isOpen) return undefined;
+    const timer = window.setTimeout(() => searchInputRef.current?.focus(), 30);
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setIsOpen(false);
+        triggerRef.current?.focus();
+        return;
+      }
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        const list = listRef.current;
+        if (!list) return;
+        const options = Array.from(list.querySelectorAll<HTMLButtonElement>('button[role="option"]'));
+        if (!options.length) return;
+        event.preventDefault();
+        const activeIndex = options.indexOf(document.activeElement as HTMLButtonElement);
+        const delta = event.key === 'ArrowDown' ? 1 : -1;
+        const nextIndex = activeIndex === -1
+          ? (delta > 0 ? 0 : options.length - 1)
+          : (activeIndex + delta + options.length) % options.length;
+        options[nextIndex]?.focus();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
   }, [isOpen]);
 
-  const activeModelObj = useMemo(() => {
-    return backends.find((backend) => backend.id === activeBackend);
-  }, [backends, activeBackend]);
+  const activeModelObj = useMemo(
+    () => backends.find((backend) => backend.id === activeBackend),
+    [backends, activeBackend],
+  );
 
-  const activeLabel = activeModelObj ? (activeModelObj.model || activeModelObj.id) : 'Auto cascade';
+  const activeLabel = activeModelObj ? activeModelObj.model || activeModelObj.id : 'Auto cascade';
 
-  // Group backends dynamically without hardcoding model lists
   const groupedBackends = useMemo(() => {
     const query = searchQuery.toLowerCase().trim();
     const filtered = backends.filter((backend) => {
@@ -90,10 +107,8 @@ export function ModelPicker({ backends, activeBackend, onSelect, disabled = fals
         groupKey = 'dashscope';
       }
 
-      const groupName = PROVIDER_NAMES[groupKey] || (groupKey.charAt(0).toUpperCase() + groupKey.slice(1));
-      if (!groups[groupName]) {
-        groups[groupName] = [];
-      }
+      const groupName = PROVIDER_NAMES[groupKey] || groupKey.charAt(0).toUpperCase() + groupKey.slice(1);
+      if (!groups[groupName]) groups[groupName] = [];
       groups[groupName].push(backend);
     }
     return groups;
@@ -112,134 +127,135 @@ export function ModelPicker({ backends, activeBackend, onSelect, disabled = fals
   };
 
   return (
-    <div className="model-picker-wrap" ref={containerRef}>
+    <div className="mk-picker" ref={containerRef}>
       <button
         ref={triggerRef}
         type="button"
-        className={`model-picker-trigger ${isOpen ? 'active' : ''}`}
+        className={`mk-picker-trigger ${isOpen ? 'is-open' : ''}`}
         onClick={() => setIsOpen((open) => !open)}
         disabled={disabled}
         aria-haspopup="listbox"
         aria-expanded={isOpen}
-        title={`Active model: ${activeLabel} (Click to change)`}
+        title={`Active model: ${activeLabel}`}
       >
         {activeBackend ? (
-          <Bot size={14} className="model-picker-icon" />
+          <Bot size={14} className="shrink-0" aria-hidden="true" />
         ) : (
-          <Sparkles size={14} className="model-picker-icon accent" />
+          <Sparkles size={14} className="mk-accent-icon shrink-0" aria-hidden="true" />
         )}
-        <span className="model-picker-label">{activeLabel}</span>
+        <span className="mk-picker-label">{activeLabel}</span>
         {activeModelObj?.latency_tier && (
-          <span className={`model-picker-chip ${activeModelObj.latency_tier}`}>{activeModelObj.latency_tier}</span>
+          <span className="mk-chip-mini">{activeModelObj.latency_tier}</span>
         )}
-        <ChevronDown size={13} className={`model-picker-chevron ${isOpen ? 'open' : ''}`} />
+        <ChevronDown
+          size={13}
+          className={`mk-picker-chevron shrink-0 ${isOpen ? 'is-rotated' : ''}`}
+          aria-hidden="true"
+        />
       </button>
 
       {isOpen && (
-        <div className="model-picker-popover" role="listbox" aria-label="Select AI model">
-          <div className="model-picker-header">
-            <div className="model-picker-search">
-              <Search size={14} className="muted" />
-              <input
-                ref={searchInputRef}
-                value={searchQuery}
-                onChange={(event) => setSearchQuery(event.target.value)}
-                placeholder="Search models, providers…"
-                aria-label="Filter models"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  className="model-picker-clear"
-                  onClick={() => setSearchQuery('')}
-                  aria-label="Clear search"
-                >
-                  <X size={13} />
-                </button>
-              )}
-            </div>
+        <div className="mk-picker-popover" role="listbox" aria-label="Select AI model">
+          <div className="mk-picker-search-wrap">
+            <Search size={14} className="mk-muted-icon shrink-0" aria-hidden="true" />
+            <input
+              ref={searchInputRef}
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              placeholder="Filter models or providers..."
+              aria-label="Filter models"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                className="mk-icon-clear"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear model search"
+              >
+                <X size={13} aria-hidden="true" />
+              </button>
+            )}
           </div>
 
-          <div className="model-picker-list">
-            {/* Auto Cascade Option */}
+          <div className="mk-picker-list" ref={listRef}>
             {showAutoCascade && (
-              <div
+              <button
+                type="button"
                 role="option"
                 aria-selected={activeBackend === ''}
-                className={`model-picker-item auto-option ${activeBackend === '' ? 'selected' : ''}`}
+                className={`mk-picker-option ${activeBackend === '' ? 'is-selected' : ''}`}
                 onClick={() => handleSelect('')}
               >
-                <div className="model-picker-item-main">
-                  <div className="model-picker-item-title">
-                    <Sparkles size={14} className="accent" />
+                <div className="mk-picker-option-body">
+                  <div className="mk-picker-option-title">
+                    <Sparkles size={13} className="mk-accent-icon shrink-0" aria-hidden="true" />
                     <strong>Auto cascade</strong>
-                    <span className="model-picker-badge auto">Pareto Frontier</span>
+                    <span className="mk-chip-mini accent">Pareto Router</span>
                   </div>
-                  <small className="muted">Automatically routes across available models with zero-cost failover</small>
+                  <small>Routes across ready providers with automatic failover</small>
                 </div>
-                {activeBackend === '' && <Check size={14} className="model-picker-check" />}
-              </div>
+                {activeBackend === '' && <Check size={14} className="mk-accent-icon shrink-0" aria-hidden="true" />}
+              </button>
             )}
 
-            {/* Dynamically Grouped Models */}
             {Object.entries(groupedBackends).map(([providerName, items]) => (
-              <div key={providerName} className="model-picker-group">
-                <div className="model-picker-group-title">
+              <div key={providerName} className="mk-picker-group">
+                <div className="mk-picker-group-label">
                   <span>{providerName}</span>
-                  <em>{items.length}</em>
+                  <span>{items.length}</span>
                 </div>
                 {items.map((backend) => {
                   const isSelected = activeBackend === backend.id;
-                  const statusDotClass = backend.available ? 'good' : backend.quota_exhausted ? 'warn' : 'bad';
-
+                  const statusTone = backend.available ? 'good' : backend.quota_exhausted ? 'warn' : 'bad';
                   return (
-                    <div
+                    <button
+                      type="button"
                       key={backend.id}
                       role="option"
                       aria-selected={isSelected}
-                      className={`model-picker-item ${isSelected ? 'selected' : ''} ${!backend.available ? 'muted-item' : ''}`}
+                      className={`mk-picker-option ${isSelected ? 'is-selected' : ''} ${!backend.available ? 'is-dimmed' : ''}`}
                       onClick={() => handleSelect(backend.id)}
                     >
                       <span
-                        className={`status-dot ${statusDotClass}`}
-                        title={backend.available ? 'Ready' : backend.quota_exhausted ? 'Quota exhausted' : backend.status || 'Offline'}
+                        className={`mk-dot tone-${statusTone} shrink-0`}
+                        aria-hidden="true"
                       />
-                      <div className="model-picker-item-main">
-                        <div className="model-picker-item-title">
+                      <div className="mk-picker-option-body">
+                        <div className="mk-picker-option-title">
                           <strong>{backend.model || backend.id}</strong>
-                          <span className="model-picker-badge">{backend.adapter}</span>
+                          <span className="mk-chip-mini">{backend.adapter}</span>
                           {backend.latency_tier && (
-                            <span className={`model-picker-badge ${backend.latency_tier}`}>{backend.latency_tier}</span>
+                            <span className="mk-chip-mini">{backend.latency_tier}</span>
                           )}
                           {typeof backend.latency_ms === 'number' && (
-                            <span className="model-picker-latency">{backend.latency_ms}ms</span>
+                            <span className="mk-mono-meta">{backend.latency_ms}ms</span>
                           )}
                         </div>
-                        <small className="muted">
+                        <small>
                           {backend.available
-                            ? 'Ready for requests'
+                            ? 'Ready'
                             : backend.quota_exhausted
-                              ? 'Quota exhausted — auto fallback active'
+                              ? 'Quota exhausted (fallback active)'
                               : backend.status || 'Offline'}
                         </small>
                       </div>
-                      {isSelected && <Check size={14} className="model-picker-check" />}
-                    </div>
+                      {isSelected && <Check size={14} className="mk-accent-icon shrink-0" aria-hidden="true" />}
+                    </button>
                   );
                 })}
               </div>
             ))}
 
             {Object.keys(groupedBackends).length === 0 && !showAutoCascade && (
-              <div className="model-picker-empty">
-                <span>No models found matching "{searchQuery}"</span>
+              <div className="mk-picker-empty">
+                No models match &ldquo;{searchQuery}&rdquo;
               </div>
             )}
           </div>
 
-          <div className="model-picker-footer">
-            <Zap size={12} className="accent" />
-            <span>Auto cascade stays active — preferred model falls back gracefully if quota exhausts.</span>
+          <div className="mk-picker-footer">
+            <Zap size={12} className="mk-accent-icon shrink-0" aria-hidden="true" />
+            <span>Failover stays enabled automatically if a preferred model hits rate limits.</span>
           </div>
         </div>
       )}

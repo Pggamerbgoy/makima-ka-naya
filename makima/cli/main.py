@@ -408,6 +408,7 @@ def print_repl_help(console: Console) -> None:
     help_table.add_row(":quit, :exit, :q", "Exit the chat session.")
     help_table.add_row(":clear", "Clear the terminal screen.")
     help_table.add_row(":tools", "List all registered tools.")
+    help_table.add_row(":backend [name]", "Display or switch the preferred model backend.")
     help_table.add_row(":status", "Show system diagnostics and provider status.")
     help_table.add_row(":reset, :new", "Clear current session conversation history.")
     help_table.add_row(":help, :?", "Display this help menu.")
@@ -424,6 +425,7 @@ async def execute_agent_turn(
     console: Console,
     use_markdown: bool = True,
     max_turns: Optional[int] = None,
+    preferred_backend: Optional[str] = None,
 ) -> bool:
     """
     Executes a single turn of the HermesAgentEngine, dynamically updating a Rich spinner
@@ -439,13 +441,42 @@ async def execute_agent_turn(
                     f"[bold yellow]Executing tool ({turn}):[/bold yellow] {call_names}..."
                 )
 
+        def _cli_approval_handler(tool_name: str, tool_args: Dict[str, Any], risk_info: Dict[str, Any]) -> bool:
+            if os.getenv("MAKIMA_CLI_AUTO_APPROVE", "").strip().lower() in {"1", "true", "yes"}:
+                return True
+            if not getattr(sys.stdin, "isatty", lambda: False)():
+                return False
+            status_spinner.stop()
+            try:
+                reason = risk_info.get("reason") or "Side-effecting action"
+                console.print(
+                    Panel(
+                        f"[bold yellow]Approval required for '{escape(tool_name)}'[/bold yellow]\n"
+                        f"[dim]Risk:[/dim] {escape(str(risk_info.get('risk_level', 'high')))} — {escape(str(reason))}\n"
+                        f"[dim]Args:[/dim] {escape(str(tool_args)[:400])}",
+                        border_style="yellow",
+                    )
+                )
+                ans = Prompt.ask("Allow execution? [y/N]", default="n", console=console)
+                return ans.strip().lower() in {"y", "yes"}
+            finally:
+                status_spinner.start()
+
         try:
+            from makima.tools.selection import ToolExecutionGateway
+            gateway = (
+                registry
+                if isinstance(registry, ToolExecutionGateway)
+                else ToolExecutionGateway(registry, approval_handler=_cli_approval_handler, approval_policy="fail_closed")
+            )
             result = await engine.run(
                 prompt=prompt,
                 messages=conversation_history if conversation_history else None,
-                tools=registry,
+                tools=gateway,
+                tool_executor=gateway.execute,
                 task=task,
                 max_turns=max_turns,
+                preferred_backend=preferred_backend,
                 on_turn_end=on_turn_end,
             )
 
@@ -511,6 +542,7 @@ def chat_command(
     active_engine = engine or build_engine()
     active_registry = registry or build_registry()
     task = getattr(args, "task", "fast_chat") or "fast_chat"
+    preferred_backend = getattr(args, "backend", None) or getattr(args, "preferred_backend", None)
     use_markdown = not getattr(args, "no_markdown", False)
     single_message = getattr(args, "message", None)
     max_turns = getattr(args, "max_turns", None)
@@ -527,6 +559,7 @@ def chat_command(
                 console=console,
                 use_markdown=use_markdown,
                 max_turns=max_turns,
+                preferred_backend=preferred_backend,
             )
         )
         return 0 if success else 1
@@ -535,7 +568,7 @@ def chat_command(
     console.print(
         Panel.fit(
             "[bold cyan]Makima v2[/bold cyan] — Autonomous Desktop AI Assistant\n"
-            "[dim]Commands: [bold]:tools[/bold] (list tools) | [bold]:status[/bold] (diagnostics) | "
+            "[dim]Commands: [bold]:tools[/bold] (list tools) | [bold]:backend [name][/bold] (switch model) | [bold]:status[/bold] (diagnostics) | "
             "[bold]:clear[/bold] (clear) | [bold]:reset[/bold] (new topic) | [bold]:quit[/bold] (exit)[/dim]",
             title="[bold magenta]Interactive Chat REPL[/bold magenta]",
             box=box.ROUNDED,
@@ -575,6 +608,16 @@ def chat_command(
             console.clear()
             continue
 
+        if cmd.startswith(":backend"):
+            parts = user_input.split(maxsplit=1)
+            if len(parts) > 1 and parts[1].strip():
+                preferred_backend = parts[1].strip()
+                console.print(f"[dim]Active preferred backend set to: [bold cyan]{preferred_backend}[/bold cyan][/dim]")
+            else:
+                current = preferred_backend or "auto"
+                console.print(f"[dim]Current preferred backend: [bold cyan]{current}[/bold cyan][/dim]")
+            continue
+
         if cmd == ":tools":
             render_tools_table(active_registry.list_tools(), console=console)
             continue
@@ -603,6 +646,7 @@ def chat_command(
                 console=console,
                 use_markdown=use_markdown,
                 max_turns=max_turns,
+                preferred_backend=preferred_backend,
             )
         )
 
@@ -625,6 +669,7 @@ def build_parser() -> argparse.ArgumentParser:
     # chat subcommand
     chat_p = subparsers.add_parser("chat", help="Start an interactive chat REPL or send a single prompt")
     chat_p.add_argument("--task", "-t", default="fast_chat", help="ParetoRouter task cascade (default: fast_chat)")
+    chat_p.add_argument("--backend", "-b", default=None, help="Preferred model backend identifier (e.g. openrouter_free, groq, gemini)")
     chat_p.add_argument("--message", "-m", "--prompt", "-p", dest="message", default=None, help="Execute a single query and exit")
     chat_p.add_argument("--max-turns", type=int, default=30, help="Maximum autonomous turns allowed (default: 30)")
     chat_p.add_argument("--no-markdown", action="store_true", help="Disable rich markdown formatting")
@@ -650,8 +695,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     # desktop subcommand
     desktop_p = subparsers.add_parser("desktop", help="Launch Makima as a native desktop application with UI & background server")
-    desktop_p.add_argument("--host", default="127.0.0.1", help="Host address for backend server")
-    desktop_p.add_argument("--port", type=int, default=8000, help="Port for backend server")
+    desktop_p.add_argument("--host", default=None, help="Host address for backend server (defaults to config/MAKIMA_HOST)")
+    desktop_p.add_argument("--port", type=int, default=None, help="Port for backend server (defaults to config/MAKIMA_PORT)")
     desktop_p.add_argument("--debug", action="store_true", help="Enable verbose server logging")
 
     return parser
@@ -718,18 +763,14 @@ def cli_main(
         return status_command(parsed, console=con)
 
     if parsed.subcommand == "overlay":
-        from makima.overlay.hud import launch_overlay
-        con.print("[bold magenta]👑 Launching Makima Spotlight HUD Overlay...[/bold magenta]")
-        con.print("[dim]Press [Ctrl+Space] to toggle, [Esc] to dismiss.[/dim]")
-        hud = launch_overlay(engine=engine)
-        hud.mainloop()
-        return 0
+        from makima.overlay.main import main as overlay_main
+        return overlay_main()
 
     if parsed.subcommand == "desktop":
         from makima.desktop.launcher import run_desktop
         return run_desktop(
-            host=getattr(parsed, "host", "127.0.0.1"),
-            port=getattr(parsed, "port", 8000),
+            host=getattr(parsed, "host", None),
+            port=getattr(parsed, "port", None),
             debug=getattr(parsed, "debug", False),
         )
 

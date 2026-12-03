@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -26,8 +27,14 @@ logger = logging.getLogger("makima.sentinel.proactive_daemon")
 COOLDOWN_MINUTES = 30
 SNOOZE_HOURS = 4
 HABIT_WINDOW_MINUTES = 15
-BRAIN_URL = "http://127.0.0.1:8000"
+BRAIN_URL: Optional[str] = None
 BRAIN_TIMEOUT_S = 10.0
+
+
+def _get_brain_url() -> str:
+    """Resolve the active Makima brain HTTP base URL dynamically."""
+    from makima.config import resolve_brain_url
+    return resolve_brain_url(BRAIN_URL)
 
 
 # ---------------------------------------------------------------------------
@@ -40,18 +47,21 @@ def _get_data_dir() -> Path:
 
 
 def _load_state(data_dir: Path) -> Dict[str, Any]:
-    """Load sentinel_state.json; returns empty defaults if missing/corrupt."""
+    """Load sentinel_state.json (falling back to legacy proactive_state.json if needed)."""
     state_path = data_dir / "sentinel_state.json"
+    legacy_path = data_dir / "proactive_state.json"
     defaults: Dict[str, Any] = {
         "last_notification_ts": None,
         "snooze_until": None,
         "rejection_log": [],
     }
-    if not state_path.exists():
+    target_path = state_path if state_path.exists() else legacy_path
+    if not target_path.exists():
         return defaults
     try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-        defaults.update(data)
+        data = json.loads(target_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            defaults.update(data)
         return defaults
     except Exception:
         return defaults
@@ -60,6 +70,7 @@ def _load_state(data_dir: Path) -> Dict[str, Any]:
 def _save_state(data_dir: Path, state: Dict[str, Any]) -> None:
     state_path = data_dir / "sentinel_state.json"
     try:
+        data_dir.mkdir(parents=True, exist_ok=True)
         state_path.write_text(
             json.dumps(state, indent=2, ensure_ascii=False),
             encoding="utf-8",
@@ -201,12 +212,14 @@ def _build_suggestion(trigger_type: str, context: Dict[str, Any]) -> str:
             f"Makima could do for the user right now (e.g. open apps, play music)."
         )
         payload = {
+            "prompt": prompt,
             "message": prompt,
             "user_id": "sentinel_daemon",
             "session_id": "proactive",
         }
         client = get_shared_sync_client()
-        resp = client.post(f"{BRAIN_URL}/api/chat", json=payload, timeout=BRAIN_TIMEOUT_S)
+        brain_url = _get_brain_url()
+        resp = client.post(f"{brain_url}/api/chat", json=payload, timeout=BRAIN_TIMEOUT_S)
         if resp.status_code == 200:
             data = resp.json()
             suggestion = (
@@ -272,16 +285,30 @@ def _dispatch_toast(
 
         elif "haan" in clean_arg or "karo" in clean_arg:
             logger.info("Proactive toast accepted by user for habit: %s", habit_id)
-            if habit_apps:
-                target_app = habit_apps[0]
+            clean_apps = [str(a).strip() for a in (habit_apps or []) if str(a).strip()]
+            if clean_apps:
+                target_app = clean_apps[0]
+                clean_target = re.sub(r"\.exe$", "", target_app, flags=re.IGNORECASE).strip() or target_app
                 try:
                     from makima.tools.os.apps import launch_app
                     from makima.tools.os.windows import focus_window
 
-                    focused = focus_window(title_query=target_app.replace(".exe", ""))
-                    if not focused.get("success"):
-                        launch_app(app_name=target_app)
-                        logger.info("Proactively launched app: %s", target_app)
+                    focused = focus_window(title_query=clean_target)
+                    if not (isinstance(focused, dict) and focused.get("success")):
+                        launch_res = launch_app(app_name=target_app)
+                        if isinstance(launch_res, dict) and launch_res.get("success"):
+                            logger.info("Proactively launched app: %s", target_app)
+                        else:
+                            from makima.tools.os.app_opener import launch_application
+                            opener_res = launch_application(app_name=clean_target)
+                            if isinstance(opener_res, dict) and opener_res.get("success"):
+                                logger.info("Proactively launched app via AppOpener: %s", clean_target)
+                            else:
+                                logger.warning(
+                                    "Could not launch proactive app '%s': %s",
+                                    target_app,
+                                    (opener_res or launch_res or {}).get("error", "unknown error"),
+                                )
                     else:
                         logger.info("Proactively focused app: %s", target_app)
                 except Exception as exc:
@@ -390,7 +417,8 @@ def _evaluate_and_act_sync() -> None:
         if matched_habit:
             trigger_type = "habit_window"
             context["habit_label"] = matched_habit.get("label", "your routine")
-            context["app_label"] = matched_habit.get("apps", [context["active_process"]])[0]
+            habit_app_list = [str(a).strip() for a in (matched_habit.get("apps") or []) if str(a).strip()]
+            context["app_label"] = habit_app_list[0] if habit_app_list else (context.get("active_process") or "your workspace")
 
     if trigger_type is None:
         logger.debug("Proactive daemon: no trigger fired this cycle.")
@@ -405,7 +433,7 @@ def _evaluate_and_act_sync() -> None:
 
     # --- Dispatch toast in background thread (non-blocking) ---
     habit_id = matched_habit.get("id") if matched_habit else None
-    habit_apps = matched_habit.get("apps", []) if matched_habit else []
+    habit_apps = [str(a).strip() for a in (matched_habit.get("apps") or []) if str(a).strip()] if matched_habit else []
     toast_thread = threading.Thread(
         target=_dispatch_toast,
         args=(suggestion, habit_id, habit_apps, data_dir),

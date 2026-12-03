@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import re
+from pathlib import Path
 from typing import Any, List, Optional, Set, Tuple
 
 from makima.memory.state import StateMemory
@@ -34,7 +35,7 @@ class ImplicitPreferenceLearner:
         # Corrections: "No, don't use X, use Y instead" / "Don't use X, use Y"
         (
             re.compile(
-                r"(?:no|nahi|wrong)?\s*,?\s*(?:don't|do not|mat)\s+(?:use|open|run|do)\s+([^,.\n]+?)(?:,?\s*(?:use|open|run|do|karo)\s+([^,.\n]+?)(?:\s+instead)?)?$",
+                r"(?:no|nahi|wrong)?\s*,?\s*(?:don't|do not|mat)\s+(?:use|open|run|do)\s+((?:[^\n,]|(?<=\w)\.(?=\w))+?)(?:,?\s*(?:use|open|run|do|karo)\s+((?:[^\n,]|(?<=\w)\.(?=\w))+?)(?:\s+instead)?)?$",
                 re.IGNORECASE,
             ),
             "correction",
@@ -42,7 +43,7 @@ class ImplicitPreferenceLearner:
         # Direct Preference: "I prefer X", "I prefer using X", "I like X"
         (
             re.compile(
-                r"(?:i\s+prefer|i\s+like|i\s+always\s+prefer|mujhe\s+pasand\s+hai)\s+(?:to\s+use\s+|using\s+|to\s+have\s+)?([^,.\n]+)",
+                r"(?:i\s+prefer|i\s+like|i\s+always\s+prefer|mujhe\s+pasand\s+hai)\s+(?:to\s+use\s+|using\s+|to\s+have\s+)?((?:[^\n,]|(?<=\w)\.(?=\w))+)",
                 re.IGNORECASE,
             ),
             "preference",
@@ -50,7 +51,7 @@ class ImplicitPreferenceLearner:
         # Directives: "Always do X", "Always use X", "Hamesha X use karo"
         (
             re.compile(
-                r"(?:always|hamesha)\s+([^,.\n]+)",
+                r"(?:always|hamesha)\s+((?:[^\n,]|(?<=\w)\.(?=\w))+)",
                 re.IGNORECASE,
             ),
             "always",
@@ -58,7 +59,7 @@ class ImplicitPreferenceLearner:
         # Negative directives: "Never do X", "Never use X", "Kabhi mat karo"
         (
             re.compile(
-                r"(?:never|kabhi\s+mat)\s+([^,.\n]+)",
+                r"(?:never|kabhi\s+mat)\s+((?:[^\n,]|(?<=\w)\.(?=\w))+)",
                 re.IGNORECASE,
             ),
             "never",
@@ -66,7 +67,7 @@ class ImplicitPreferenceLearner:
         # Temporal shifts: "From now on, do X", "Ab se X karo"
         (
             re.compile(
-                r"(?:from\s+now\s+on|ab\s+se)\s*,?\s*([^,.\n]+)",
+                r"(?:from\s+now\s+on|ab\s+se)\s*,?\s*((?:[^\n,]|(?<=\w)\.(?=\w))+)",
                 re.IGNORECASE,
             ),
             "from_now_on",
@@ -181,7 +182,7 @@ class ImplicitPreferenceLearner:
             if not match:
                 continue
 
-            groups = [g.strip() for g in match.groups() if g]
+            groups = [g.strip().rstrip(".") for g in match.groups() if g]
             if not groups:
                 continue
 
@@ -397,16 +398,13 @@ class ImplicitPreferenceLearner:
         Synchronous — safe to call from APScheduler background jobs.
         Returns the count of newly written habit entries.
         """
-        import json as _json
-        from pathlib import Path as _Path
-
-        path = _Path(habits_json_path)
+        path = Path(habits_json_path)
         if not path.exists():
             logger.debug("ingest_habits: HABITS.json not found at %s", path)
             return 0
 
         try:
-            data = _json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
         except Exception as exc:
             logger.warning("ingest_habits: Could not read HABITS.json: %s", exc)
             return 0

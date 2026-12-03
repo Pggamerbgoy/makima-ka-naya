@@ -1,39 +1,45 @@
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   AlertTriangle,
-  ArrowUpRight,
-  Bookmark,
   Brain,
   Check,
   ChevronDown,
+  ChevronRight,
   Clock,
-  Code2,
   Copy,
-  Download,
+  Cpu,
+  Eye,
   FileText,
-  Globe,
+  Loader2,
+  Paperclip,
+  PanelRight,
   RotateCcw,
-  Search,
+  ShieldAlert,
   Sparkles,
   Square,
   Terminal,
-  Volume2,
-  VolumeX,
-  Wand2,
+  WrapText,
   Wrench,
 } from 'lucide-react';
-import { ArtifactCard } from './ArtifactCard';
-import { Button } from './ui';
-import { playSoftPop } from '../utils/soundEffects';
 import type { Artifact, ExecutionStep } from '../types';
+import { ArtifactCard } from './ArtifactCard';
+import { Button, StatusBadge } from './ui';
+
+export type ChatAttachmentData = {
+  id: string;
+  name: string;
+  size: number;
+  mimeType?: string;
+  textPreview?: string;
+};
 
 export type ChatMessageData = {
   id: string;
   role: 'user' | 'assistant';
   content: string;
-  attachments?: Array<{ id: string; name: string; size: number }>;
+  attachments?: ChatAttachmentData[];
   artifacts?: Artifact[];
   pending?: boolean;
   error?: string;
@@ -45,370 +51,212 @@ export type ChatMessageData = {
 
 type Props = {
   message: ChatMessageData;
-  copied: boolean;
-  onCopy: (content: string, id?: string) => void;
-  onRetry: (message: ChatMessageData) => void;
-  onCanvas: (artifact: Artifact) => void;
-  onFullscreen: (artifact: Artifact) => void;
+  copied?: boolean;
+  onCopy?: (content: string, id?: string) => void;
+  onRetry?: (message: ChatMessageData) => void;
+  onCanvas?: (artifact: Artifact) => void;
+  onFullscreen?: (artifact: Artifact) => void;
   onSelectSuggestion?: (suggestion: string) => void;
-  onStop?: (id: string) => void;
-  onPermissionResponse?: (permissionId: string, allowed: boolean) => void;
+  onStop?: () => void;
+  onPermissionResponse?: (callId: string, approved: boolean) => void;
+  onOpenAttachment?: (att: ChatAttachmentData) => void;
 };
 
-const REACTION_OPTIONS = ['👍', '❤️', '💡', '🚀'];
-const REMARK_PLUGINS = [remarkGfm];
-
-function formatBytes(size: number) {
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${Math.ceil(size / 1024)} KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function getStepIcon(type: string, name?: string) {
-  if (type === 'thought') return <Brain size={13} />;
-  const n = (name || '').toLowerCase();
-  if (n.includes('browser') || n.includes('navigate') || n.includes('fetch') || n.includes('url')) {
-    return <Globe size={13} />;
-  }
-  if (n.includes('search')) {
-    return <Search size={13} />;
-  }
-  if (n.includes('command') || n.includes('bash') || n.includes('shell') || n.includes('exec')) {
-    return <Terminal size={13} />;
-  }
-  return <Wrench size={13} />;
+function formatTime(timestamp?: number): string {
+  if (!timestamp) return '';
+  const date = new Date(timestamp);
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
-function formatArgSummary(args: unknown): string {
-  if (!args || typeof args !== 'object') return '';
-  const obj = args as Record<string, unknown>;
-  const parts: string[] = [];
-  if (obj.action) parts.push(`action: ${String(obj.action)}`);
-  if (obj.url) {
-    const urlStr = String(obj.url);
-    try {
-      const u = new URL(urlStr);
-      parts.push(`url: ${u.hostname}${u.pathname}`);
-    } catch {
-      parts.push(`url: ${urlStr.slice(0, 45)}`);
-    }
-  }
-  if (obj.query) parts.push(`query: "${String(obj.query).slice(0, 40)}"`);
-  if (obj.command) parts.push(`cmd: "${String(obj.command).slice(0, 40)}"`);
-  if (obj.selector) parts.push(`sel: ${String(obj.selector)}`);
-  if (obj.text) parts.push(`text: "${String(obj.text).slice(0, 30)}"`);
-  if (obj.app_name) parts.push(`app: ${String(obj.app_name)}`);
-  if (obj.path) parts.push(`path: ${String(obj.path)}`);
-
-  if (!parts.length) {
-    const keys = Object.keys(obj).slice(0, 3);
-    return keys.map((k) => `${k}: ${String(obj[k]).slice(0, 25)}`).join(', ');
-  }
-  return parts.join(' · ');
-}
-
-function formatResultPreview(result: unknown): string {
-  if (result === undefined || result === null) return '';
-  if (typeof result === 'string') return result;
-  try {
-    return JSON.stringify(result, null, 2);
-  } catch {
-    return String(result);
-  }
-}
-
-function ExecutionStepItem({
-  step,
-  isLive,
-  onPermissionResponse,
-}: {
-  step: ExecutionStep;
-  isLive?: boolean;
-  onPermissionResponse?: (permissionId: string, allowed: boolean) => void;
-}) {
-  const [detailsOpen, setDetailsOpen] = useState(false);
-  const isThought = step.type === 'thought';
-  const isFailed = step.status === 'failed';
-  const isRunning = step.status === 'running';
-  const isAwaitingApproval = step.status === 'awaiting_approval';
-
-  const duration = step.durationMs ?? step.duration_ms;
-  const argSummary = useMemo(() => formatArgSummary(step.arguments), [step.arguments]);
-  const resultStr = useMemo(() => formatResultPreview(step.result), [step.result]);
-  const hasDetails = Boolean(step.arguments && typeof step.arguments === 'object' && Object.keys(step.arguments).length > 0) || Boolean(resultStr) || Boolean(step.error);
-
+function MakimaMonogram() {
   return (
-    <div className={`step-timeline-item ${step.status}`}>
-      <div className={`step-timeline-icon ${step.status}`}>
-        {isRunning ? (
-          <div className="step-spinner" />
-        ) : isAwaitingApproval ? (
-          <AlertTriangle size={12} className="text-amber-400" />
-        ) : isFailed ? (
-          <AlertTriangle size={12} className="text-error" />
-        ) : isThought ? (
-          <Brain size={12} className="text-accent" />
-        ) : (
-          <Check size={12} className="text-success" />
-        )}
-      </div>
-      <div className="step-timeline-content">
-        <div
-          className={`step-main-row ${hasDetails ? 'clickable' : ''}`}
-          onClick={() => hasDetails && setDetailsOpen((v) => !v)}
-          role={hasDetails ? 'button' : undefined}
-          tabIndex={hasDetails ? 0 : undefined}
-        >
-          <div className="step-title-wrap">
-            <span className="step-type-icon">{getStepIcon(step.type, step.name)}</span>
-            <span className="step-name">{isThought ? 'Reasoning' : (step.name || 'Tool Call')}</span>
-            {argSummary ? <span className="step-arg-summary">{argSummary}</span> : null}
-            {isThought && step.stage ? (
-              <span className="step-thought-snippet">{step.stage.slice(0, 75)}{step.stage.length > 75 ? '…' : ''}</span>
-            ) : null}
-          </div>
-          <div className="step-meta-wrap">
-            {duration ? <span className="step-duration">{duration}ms</span> : null}
-            {isAwaitingApproval ? (
-              <span className="step-badge border border-amber-500/40 bg-amber-500/10 text-amber-400">
-                Awaiting Approval
-              </span>
-            ) : null}
-            {isFailed ? <span className="step-badge error">Failed</span> : null}
-            {isRunning ? <span className="step-badge running">Running…</span> : null}
-            {hasDetails ? (
-              <span className={`step-details-toggle ${detailsOpen ? 'open' : ''}`}>
-                <ChevronDown size={11} />
-              </span>
-            ) : null}
-          </div>
-        </div>
-
-        {isAwaitingApproval && (
-          <div className="mt-2.5 p-3 rounded-lg border border-amber-500/50 bg-amber-500/10 text-amber-200">
-            <div className="flex items-center gap-1.5 font-semibold text-amber-400 text-xs mb-1.5">
-              <span aria-hidden="true">⚠️</span>
-              <span>Security Permission Required</span>
-            </div>
-            <div className="text-xs text-amber-200/90 mb-1.5">
-              Tool <strong className="font-mono text-amber-300 font-semibold">{step.name || 'Action'}</strong> requests execution:
-            </div>
-            {step.arguments && (
-              <pre className="mb-2.5 p-2 rounded bg-black/40 text-[11px] font-mono text-amber-100 overflow-x-auto max-h-48 border border-amber-500/20 whitespace-pre-wrap">
-                {typeof step.arguments === 'object' && step.arguments !== null
-                  ? JSON.stringify(step.arguments, null, 2)
-                  : String(step.arguments)}
-              </pre>
-            )}
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                className="px-3 py-1.5 rounded text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white transition-colors flex items-center gap-1 cursor-pointer shadow-sm border border-emerald-400/30"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onPermissionResponse?.(step.permission_id || step.id, true);
-                }}
-              >
-                <Check size={12} />
-                <span>Allow Once</span>
-              </button>
-              <button
-                type="button"
-                className="px-3 py-1.5 rounded text-xs font-semibold bg-rose-600/90 hover:bg-rose-500 active:bg-rose-700 text-white transition-colors flex items-center gap-1 cursor-pointer shadow-sm border border-rose-400/30"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onPermissionResponse?.(step.permission_id || step.id, false);
-                }}
-              >
-                <span>Deny</span>
-              </button>
-            </div>
-          </div>
-        )}
-
-        {detailsOpen && hasDetails && !isAwaitingApproval && (
-          <div className="step-details-panel">
-            {step.arguments && typeof step.arguments === 'object' && Object.keys(step.arguments).length > 0 && (
-              <div className="step-details-section">
-                <div className="step-section-label">Parameters</div>
-                <pre className="step-code">{JSON.stringify(step.arguments, null, 2)}</pre>
-              </div>
-            )}
-            {step.error && (
-              <div className="step-details-section">
-                <div className="step-section-label error">Error / Failure</div>
-                <pre className="step-code error">{step.error}</pre>
-              </div>
-            )}
-            {resultStr && !step.error && (
-              <div className="step-details-section">
-                <div className="step-section-label">Output</div>
-                <pre className="step-code">{resultStr.length > 3000 ? resultStr.slice(0, 3000) + '\n…[truncated]' : resultStr}</pre>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-    </div>
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect x="2.5" y="2.5" width="19" height="19" rx="4" stroke="currentColor" strokeWidth="2" />
+      <path
+        d="M7 16V8L12 13L17 8V16"
+        stroke="currentColor"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
   );
 }
 
-function ExecutionStepsAccordion({
-  steps,
-  messagePending,
-  currentStage,
-  onStop,
-  messageId,
-  hasError,
+const StepItem = memo(function StepItem({
+  step,
   onPermissionResponse,
-  hasContent,
 }: {
-  steps?: ExecutionStep[];
-  messagePending?: boolean;
-  currentStage?: string;
-  onStop?: (id: string) => void;
-  messageId: string;
-  hasError?: boolean;
-  onPermissionResponse?: (permissionId: string, allowed: boolean) => void;
-  hasContent?: boolean;
+  step: ExecutionStep;
+  onPermissionResponse?: (callId: string, approved: boolean) => void;
 }) {
-  const [isOpen, setIsOpen] = useState(() => Boolean(hasError || steps?.some((s) => s.status === 'failed' || s.status === 'awaiting_approval')));
+  const [expanded, setExpanded] = useState(false);
+  const isAwaitingApproval = step.status === 'awaiting_approval';
+  const permissionId = step.permission_id || step.id;
 
-  if (!steps || steps.length === 0) {
-    if (messagePending && !hasContent) {
-      return (
-        <div className="thinking-stage" aria-label="Makima is working">
-          <div className="thinking-header">
-            <div className="aurora-pulse">
-              <Sparkles size={13} className="aurora-sparkle" />
-              <span>{currentStage || 'Makima is reasoning & synthesizing...'}</span>
-            </div>
-            {onStop && (
-              <button
-                type="button"
-                className="stop-response-bubble-btn"
-                onClick={() => onStop(messageId)}
-                title="Stop response"
-                aria-label="Stop response"
-              >
-                <Square size={10} fill="currentColor" />
-                <span>Stop response</span>
-              </button>
-            )}
-          </div>
-          <div className="typing"><i /><i /><i /></div>
-        </div>
-      );
+  const argsString = useMemo(() => {
+    if (!step.arguments) return '';
+    if (typeof step.arguments === 'string') return step.arguments;
+    try {
+      return JSON.stringify(step.arguments, null, 2);
+    } catch {
+      return String(step.arguments);
     }
-    return null;
-  }
+  }, [step.arguments]);
 
-  const toolSteps = steps.filter((s) => s.type === 'tool');
-  const failedStep = steps.find((s) => s.status === 'failed');
-  const awaitingStep = steps.find((s) => s.status === 'awaiting_approval');
-  const uniqueTools = Array.from(new Set(toolSteps.map((s) => s.name).filter(Boolean))) as string[];
-  const totalDuration = steps.reduce((acc, s) => acc + (s.durationMs ?? s.duration_ms ?? 0), 0);
+  const resultString = useMemo(() => {
+    if (step.result === undefined || step.result === null) return '';
+    if (typeof step.result === 'string') return step.result;
+    try {
+      return JSON.stringify(step.result, null, 2);
+    } catch {
+      return String(step.result);
+    }
+  }, [step.result]);
 
-  if (messagePending) {
+  if (step.type === 'thought') {
     return (
-      <div className="execution-steps-live" aria-label="Makima execution progress">
-        <div className="thinking-header">
-          <div className="aurora-pulse">
-            <Sparkles size={13} className="aurora-sparkle" />
-            <span>{currentStage || (awaitingStep ? `Waiting for permission: ${awaitingStep.name || 'action'}…` : uniqueTools.length ? `Executing ${uniqueTools[uniqueTools.length - 1]}…` : 'Makima is reasoning…')}</span>
+      <div className="mk-step-item thought">
+        <div className="mk-step-row" onClick={() => setExpanded((p) => !p)} role="button" tabIndex={0}>
+          <Brain size={14} className="mk-accent-icon shrink-0" aria-hidden="true" />
+          <span className="mk-step-name">Reasoning &amp; Plan</span>
+          <span className="mk-step-snippet">{step.stage || 'Internal deliberation'}</span>
+          <span className="mk-step-chevron">{expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</span>
+        </div>
+        {expanded && step.stage && (
+          <div className="mk-step-details">
+            <pre className="mk-step-code">{step.stage}</pre>
           </div>
-          {onStop && (
-            <button
-              type="button"
-              className="stop-response-bubble-btn"
-              onClick={() => onStop(messageId)}
-              title="Stop response"
-              aria-label="Stop response"
-            >
-              <Square size={10} fill="currentColor" />
-              <span>Stop response</span>
-            </button>
-          )}
-        </div>
-
-        <div className="execution-timeline live">
-          {steps.map((step) => (
-            <ExecutionStepItem key={step.id} step={step} isLive onPermissionResponse={onPermissionResponse} />
-          ))}
-        </div>
-        {!hasContent && <div className="typing"><i /><i /><i /></div>}
+        )}
       </div>
     );
   }
 
-  const summaryTitle = awaitingStep
-    ? `Permission required: ${awaitingStep.name || 'action'}`
-    : failedStep
-    ? `Stopped at step: ${failedStep.name || 'action'} (${failedStep.error ? failedStep.error.slice(0, 50) : 'Failed'})`
-    : toolSteps.length > 0
-    ? `Thought & executed ${toolSteps.length} step${toolSteps.length === 1 ? '' : 's'}`
-    : `Thought process (${steps.length} steps)`;
-
   return (
-    <div className={`execution-steps-accordion ${failedStep ? 'has-failure' : awaitingStep ? 'has-permission' : ''}`}>
-      <button
-        type="button"
-        className="execution-steps-summary"
-        onClick={() => setIsOpen((prev) => !prev)}
-        aria-expanded={isOpen}
+    <div className={`mk-step-item ${isAwaitingApproval ? 'is-awaiting' : ''}`}>
+      <div
+        className="mk-step-row is-interactive"
+        onClick={() => setExpanded((p) => !p)}
+        role="button"
+        tabIndex={0}
       >
-        <div className="summary-left">
-          {awaitingStep ? (
-            <AlertTriangle size={13} className="text-amber-400 summary-icon" />
-          ) : failedStep ? (
-            <AlertTriangle size={13} className="text-warning summary-icon" />
+        <div className={`mk-step-node status-${step.status}`}>
+          {step.status === 'running' ? (
+            <Loader2 size={12} className="mk-spin" />
+          ) : step.status === 'completed' ? (
+            <Check size={12} />
+          ) : step.status === 'awaiting_approval' ? (
+            <ShieldAlert size={12} />
           ) : (
-            <Brain size={13} className="summary-icon" />
+            <AlertTriangle size={12} />
           )}
-          <span className="summary-title">{summaryTitle}</span>
-          <div className="summary-pills">
-            {uniqueTools.map((t) => (
-              <span key={t} className="summary-tool-pill">{t}</span>
-            ))}
-            {totalDuration > 0 && (
-              <span className="summary-duration-pill">
-                <Clock size={10} />
-                {(totalDuration / 1000).toFixed(1)}s
-              </span>
-            )}
-          </div>
         </div>
-        <div className={`summary-chevron ${isOpen ? 'open' : ''}`}>
-          <ChevronDown size={14} />
+        <div className="mk-step-title">
+          <Wrench size={13} className="mk-step-type-icon" aria-hidden="true" />
+          <span className="mk-step-name">{step.name || 'Tool invocation'}</span>
+          {step.durationMs !== undefined && (
+            <span className="mk-mono-meta">{step.durationMs}ms</span>
+          )}
         </div>
-      </button>
+        <div className="mk-step-meta">
+          <StatusBadge
+            value={
+              step.status === 'awaiting_approval'
+                ? 'Approval required'
+                : step.status === 'running'
+                  ? 'Running'
+                  : step.status === 'completed'
+                    ? 'Success'
+                    : 'Failed'
+            }
+            tone={
+              step.status === 'completed'
+                ? 'good'
+                : step.status === 'running'
+                  ? 'neutral'
+                  : step.status === 'awaiting_approval'
+                    ? 'warn'
+                    : 'bad'
+            }
+          />
+          <span className="mk-step-chevron">{expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</span>
+        </div>
+      </div>
 
-      {isOpen && (
-        <div className="execution-steps-body">
-          <div className="execution-timeline">
-            {steps.map((step) => (
-              <ExecutionStepItem key={step.id} step={step} onPermissionResponse={onPermissionResponse} />
-            ))}
+      {isAwaitingApproval && onPermissionResponse && (
+        <div className="mk-permission-card" role="alert">
+          <div className="mk-permission-head">
+            <ShieldAlert size={16} className="mk-warn-icon shrink-0" aria-hidden="true" />
+            <div className="mk-permission-title-group">
+              <strong>Privileged tool execution requested</strong>
+              <p>Makima needs your confirmation before executing <code>{step.name}</code>.</p>
+            </div>
           </div>
+          {argsString && (
+            <div className="mk-permission-args">
+              <pre>{argsString}</pre>
+            </div>
+          )}
+          <div className="mk-permission-actions">
+            <Button
+              className="is-good"
+              onClick={(e) => {
+                e.stopPropagation();
+                onPermissionResponse(permissionId, true);
+              }}
+            >
+              <Check size={13} aria-hidden="true" />
+              <span>Approve Execution</span>
+            </Button>
+            <Button
+              className="is-danger"
+              onClick={(e) => {
+                e.stopPropagation();
+                onPermissionResponse(permissionId, false);
+              }}
+            >
+              <AlertTriangle size={13} aria-hidden="true" />
+              <span>Deny</span>
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {expanded && (
+        <div className="mk-step-details">
+          {argsString && (
+            <div className="mk-step-detail-block">
+              <span className="mk-mono-meta">Arguments:</span>
+              <pre className="mk-step-code">{argsString}</pre>
+            </div>
+          )}
+          {resultString && (
+            <div className="mk-step-detail-block">
+              <span className="mk-mono-meta">Result:</span>
+              <pre className="mk-step-code">{resultString}</pre>
+            </div>
+          )}
+          {step.error && (
+            <div className="mk-step-detail-block error">
+              <span className="mk-mono-meta">Error:</span>
+              <pre className="mk-step-code text-bad">{step.error}</pre>
+            </div>
+          )}
         </div>
       )}
     </div>
   );
-}
-
-function downloadMarkdown(content: string, id: string) {
-  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = `makima-response-${id.slice(0, 8)}.md`;
-  anchor.click();
-  URL.revokeObjectURL(url);
-}
+});
 
 export const ChatMessage = memo(function ChatMessage({
   message,
-  copied,
+  copied = false,
   onCopy,
   onRetry,
   onCanvas,
@@ -416,188 +264,337 @@ export const ChatMessage = memo(function ChatMessage({
   onSelectSuggestion,
   onStop,
   onPermissionResponse,
+  onOpenAttachment,
 }: Props) {
-  const timestamp = useMemo(() => {
-    return message.createdAt ? new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
-  }, [message.createdAt]);
-  const [reactions, setReactions] = useState<Record<string, number>>({});
-  const [activeReactions, setActiveReactions] = useState<Record<string, boolean>>({});
-  const [particles, setParticles] = useState<Array<{ id: number; emoji: string; driftX: number }>>([]);
-  const [speaking, setSpeaking] = useState(false);
-  const [showRaw, setShowRaw] = useState(false);
-  const [bookmarked, setBookmarked] = useState(false);
+  const isUser = message.role === 'user';
+  const hasSteps = Boolean(message.steps && message.steps.length > 0);
+  const [stepsOpen, setStepsOpen] = useState(true);
+  const [copiedCodeBlock, setCopiedCodeBlock] = useState<string | null>(null);
+  const [wrappedBlocks, setWrappedBlocks] = useState<Record<string, boolean>>({});
 
-  useEffect(() => {
-    return () => {
-      if (speaking && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
-    };
-  }, [speaking]);
+  const handleCopyMessage = () => {
+    if (onCopy) onCopy(message.content, message.id);
+  };
 
-  const toggleSpeech = () => {
-    if (!('speechSynthesis' in window)) return;
-    if (speaking) {
-      window.speechSynthesis.cancel();
-      setSpeaking(false);
-    } else {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(message.content);
-      utterance.onend = () => setSpeaking(false);
-      utterance.onerror = () => setSpeaking(false);
-      window.speechSynthesis.speak(utterance);
-      setSpeaking(true);
+  const handleCopyCode = async (code: string, blockId: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedCodeBlock(blockId);
+      window.setTimeout(() => setCopiedCodeBlock(null), 1400);
+    } catch {
+      // clipboard unavailable
     }
   };
 
-  const handleReact = (emoji: string) => {
-    playSoftPop();
-    const isActive = activeReactions[emoji];
-    setActiveReactions((prev) => ({ ...prev, [emoji]: !isActive }));
-    setReactions((prev) => ({
-      ...prev,
-      [emoji]: (prev[emoji] || 0) + (isActive ? -1 : 1),
-    }));
+  const artifacts = message.artifacts ?? [];
+  const suggestions = message.suggestions ?? [];
 
-    if (!isActive) {
-      const particleId = Date.now() + Math.random();
-      const drift = (Math.random() - 0.5) * 36;
-      setParticles((prev) => [...prev, { id: particleId, emoji, driftX: drift }]);
-      window.setTimeout(() => {
-        setParticles((prev) => prev.filter((p) => p.id !== particleId));
-      }, 950);
-    }
-  };
-
-  return <article className={`message ${message.role}`}>
-    <div className="avatar">{message.role === 'assistant' ? <Sparkles size={15} /> : 'You'}</div>
-    <div className="message-body">
-      {message.attachments?.length ? <div className="message-attachments" aria-label="Attached files">{message.attachments.map((attachment) => <span className="message-attachment" key={attachment.id}><FileText size={13} /><span>{attachment.name}</span><small>{formatBytes(attachment.size)}</small></span>)}</div> : null}
-      {message.role === 'assistant' && (
-        <ExecutionStepsAccordion
-          steps={message.steps}
-          messagePending={message.pending}
-          currentStage={message.currentStage}
-          onStop={onStop}
-          messageId={message.id}
-          hasError={Boolean(message.error)}
-          onPermissionResponse={onPermissionResponse}
-          hasContent={Boolean(message.content)}
-        />
-      )}
-      {message.role === 'assistant' && message.pending && !message.content && (!message.steps || message.steps.length === 0) ? null : showRaw ? (
-        <pre className="raw-markdown-view">
-          {message.content || ''}
-          {message.role === 'assistant' && message.pending && Boolean(message.content) && (
-            <span className="inline-block w-2 h-4 ml-1 bg-current align-middle animate-pulse" aria-hidden="true" />
-          )}
-        </pre>
-      ) : (
-        Boolean(message.content) && (
-          <div className="message-content-render">
-            <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{message.content}</ReactMarkdown>
-            {message.role === 'assistant' && message.pending && (
-              <span className="inline-block w-2 h-4 ml-1 bg-current align-middle animate-pulse" aria-hidden="true" />
-            )}
-          </div>
-        )
-      )}
-      {message.error && <div className="message-error" role="alert"><span>{message.error}</span><Button onClick={() => onRetry(message)}><RotateCcw size={13} /> Retry</Button></div>}
-      {message.artifacts?.map((artifact) => <ArtifactCard artifact={artifact} onCanvas={onCanvas} onFullscreen={onFullscreen} key={artifact.id} />)}
-      {message.role === 'assistant' && !message.pending && Boolean(message.suggestions?.length) && (
-        <div className="suggested-replies" aria-label="Suggested follow-ups">
-          <div className="suggested-heading">
-            <Sparkles size={12} />
-            <span>Suggested replies</span>
-          </div>
-          <div className="suggested-chips">
-            {message.suggestions?.map((suggestion, index) => (
+  if (isUser) {
+    return (
+      <article className="mk-msg role-user" aria-label="User prompt">
+        {message.attachments && message.attachments.length > 0 && (
+          <div className="mk-msg-attachments">
+            {message.attachments.map((att) => (
               <button
-                key={index}
-                className="suggested-chip"
-                onClick={() => onSelectSuggestion?.(suggestion)}
+                key={att.id}
                 type="button"
+                className="mk-msg-attachment is-clickable"
+                onClick={() => onOpenAttachment?.(att)}
+                title={`Open and inspect ${att.name} in Canvas`}
+                aria-label={`Open ${att.name} in Canvas`}
               >
-                <span>{suggestion}</span>
-                <ArrowUpRight size={13} />
+                <Paperclip size={12} className="mk-accent-icon shrink-0" aria-hidden="true" />
+                <span className="truncate">{att.name}</span>
+                <span className="mk-mono-meta">({formatBytes(att.size)})</span>
+                <Eye size={11} className="mk-eye-hint shrink-0" aria-hidden="true" />
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="mk-msg-content">
+          <p className="whitespace-pre-wrap">{message.content}</p>
+        </div>
+        <div className="mk-msg-actions">
+          <Button
+            onClick={handleCopyMessage}
+            title={copied ? 'Copied' : 'Copy prompt'}
+            aria-label="Copy prompt"
+          >
+            {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+            <span className="sr-only">Copy</span>
+          </Button>
+          {onRetry && (
+            <Button
+              onClick={() => onRetry(message)}
+              title="Edit or retry this prompt"
+              aria-label="Retry prompt"
+            >
+              <RotateCcw size={12} aria-hidden="true" />
+              <span className="sr-only">Retry</span>
+            </Button>
+          )}
+        </div>
+      </article>
+    );
+  }
+
+  // Assistant message
+  return (
+    <article className="mk-msg role-assistant" aria-label="Makima response">
+      <header className="mk-msg-head">
+        <div className="mk-msg-identity">
+          <div className="mk-role-badge">
+            <MakimaMonogram />
+          </div>
+          <span className="mk-role-name">Makima</span>
+          {message.pending && (
+            <span className="mk-chip-mini accent">
+              <Loader2 size={10} className="mk-spin inline-block mr-1" />
+              Active
+            </span>
+          )}
+        </div>
+        {message.createdAt && (
+          <time className="mk-msg-time" dateTime={new Date(message.createdAt).toISOString()}>
+            {formatTime(message.createdAt)}
+          </time>
+        )}
+      </header>
+
+      {/* Trajectory / Multi-agent execution steps */}
+      {hasSteps && (
+        <section className="mk-trajectory-accordion" aria-label="Agent execution trace">
+          <button
+            type="button"
+            className="mk-trajectory-head"
+            onClick={() => setStepsOpen((prev) => !prev)}
+            aria-expanded={stepsOpen}
+          >
+            <div className="mk-trajectory-head-left">
+              <Cpu size={13} className="mk-accent-icon" aria-hidden="true" />
+              <span className="mk-trajectory-title">Execution Trajectory</span>
+              <span className="mk-mono-meta">
+                ({message.steps!.length} step{message.steps!.length === 1 ? '' : 's'})
+              </span>
+            </div>
+            <span className="mk-trajectory-chevron">
+              {stepsOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            </span>
+          </button>
+          {stepsOpen && (
+            <div className="mk-trajectory-body">
+              {message.steps!.map((step) => (
+                <StepItem
+                  key={step.id}
+                  step={step}
+                  onPermissionResponse={onPermissionResponse}
+                />
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Live stage banner if pending */}
+      {message.pending && message.currentStage && (
+        <div className="mk-active-stage-banner">
+          <span className="mk-pulse-dot" aria-hidden="true" />
+          <span className="mk-active-stage-text">{message.currentStage}</span>
+        </div>
+      )}
+
+      {/* Error state if generation failed */}
+      {message.error && (
+        <div className="mk-inline-error my-3" role="alert">
+          <AlertTriangle size={15} className="shrink-0 mk-bad-icon" aria-hidden="true" />
+          <div className="flex-1">
+            <strong>Error encountered during turn:</strong>
+            <p className="mt-1 text-sm">{message.error}</p>
+          </div>
+          {onRetry && (
+            <Button onClick={() => onRetry(message)}>
+              <RotateCcw size={13} aria-hidden="true" />
+              <span>Retry</span>
+            </Button>
+          )}
+        </div>
+      )}
+
+      {/* Main Content Prose */}
+      {message.content ? (
+        <div className="mk-msg-content mk-prose">
+          <ReactMarkdown
+            remarkPlugins={[remarkGfm]}
+            components={{
+              code({ node, className, children, ...props }: any) {
+                const match = /language-(\w+)/.exec(className || '');
+                const codeString = String(children).replace(/\n$/, '');
+                const isMultiLine = codeString.includes('\n') || Boolean(match);
+
+                if (isMultiLine) {
+                  const blockId = `code_${Math.abs(codeString.slice(0, 30).split('').reduce((a, b) => (a << 5) - a + b.charCodeAt(0), 0))}`;
+                  const isCopied = copiedCodeBlock === blockId;
+                  const isWrapped = Boolean(wrappedBlocks[blockId]);
+                  const lang = match ? match[1] : 'text';
+
+                  return (
+                    <div className="mk-code-card">
+                      <div className="mk-code-head">
+                        <div className="mk-code-window-dots" aria-hidden="true">
+                          <span className="mk-dot-red" />
+                          <span className="mk-dot-yellow" />
+                          <span className="mk-dot-green" />
+                        </div>
+                        <span className="mk-code-lang">{lang}</span>
+                        <div className="mk-code-actions">
+                          <button
+                            type="button"
+                            className={`mk-code-action-btn ${isWrapped ? 'is-active' : ''}`}
+                            onClick={() =>
+                              setWrappedBlocks((prev) => ({
+                                ...prev,
+                                [blockId]: !prev[blockId],
+                              }))
+                            }
+                            title={isWrapped ? 'Disable word wrap' : 'Wrap long lines'}
+                            aria-label={isWrapped ? 'Disable word wrap' : 'Wrap long lines'}
+                          >
+                            <WrapText size={12} aria-hidden="true" />
+                            <span>{isWrapped ? 'Wrapped' : 'Wrap'}</span>
+                          </button>
+                          {onCanvas && (
+                            <button
+                              type="button"
+                              className="mk-code-action-btn"
+                              onClick={() =>
+                                onCanvas({
+                                  id: blockId,
+                                  kind: 'code',
+                                  title: `${lang.toUpperCase()} Snippet`,
+                                  content: codeString,
+                                  language: lang,
+                                })
+                              }
+                              title="Open in Canvas"
+                              aria-label="Open in Canvas"
+                            >
+                              <PanelRight size={12} aria-hidden="true" />
+                              <span>Canvas</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="mk-code-copy-btn"
+                            onClick={() => handleCopyCode(codeString, blockId)}
+                            aria-label={`Copy ${lang} snippet`}
+                          >
+                            {isCopied ? <Check size={12} /> : <Copy size={12} />}
+                            <span>{isCopied ? 'Copied' : 'Copy'}</span>
+                          </button>
+                        </div>
+                      </div>
+                      <pre className={`mk-code-body ${isWrapped ? 'is-wrapped' : ''}`}>
+                        <code>{children}</code>
+                      </pre>
+                    </div>
+                  );
+                }
+
+                return (
+                  <code className="mk-inline-code" {...props}>
+                    {children}
+                  </code>
+                );
+              },
+              table({ children }) {
+                return (
+                  <div className="mk-table-wrap">
+                    <table className="mk-table">{children}</table>
+                  </div>
+                );
+              },
+              a({ href, children }) {
+                return (
+                  <a href={href} target="_blank" rel="noopener noreferrer" className="mk-link">
+                    {children}
+                  </a>
+                );
+              },
+            }}
+          >
+            {message.content}
+          </ReactMarkdown>
+          {message.pending && <span className="mk-stream-cursor" aria-hidden="true" />}
+        </div>
+      ) : message.pending && !hasSteps ? (
+        <div className="mk-generating-placeholder">
+          <span className="mk-pulse-dot" aria-hidden="true" />
+          <span className="mk-mono-meta">Generating response...</span>
+        </div>
+      ) : null}
+
+      {/* Artifact Cards */}
+      {artifacts.length > 0 && (
+        <section className="mk-msg-artifacts" aria-label="Generated artifacts">
+          {artifacts.map((artifact) => (
+            <ArtifactCard
+              key={artifact.id}
+              artifact={artifact}
+              onCanvas={onCanvas || (() => {})}
+              onFullscreen={onFullscreen}
+            />
+          ))}
+        </section>
+      )}
+
+      {/* Next turn suggestions */}
+      {suggestions.length > 0 && onSelectSuggestion && (
+        <div className="mk-suggestions-deck" aria-label="Suggested follow-ups">
+          <span className="mk-suggestions-label">Suggested follow-ups:</span>
+          <div className="mk-suggestions-pills">
+            {suggestions.map((sug, idx) => (
+              <button
+                key={idx}
+                type="button"
+                className="mk-suggestion-chip"
+                onClick={() => onSelectSuggestion(sug)}
+              >
+                <Sparkles size={11} aria-hidden="true" />
+                <span>{sug}</span>
               </button>
             ))}
           </div>
         </div>
       )}
-      {!message.pending && (message.content || message.error) && (
-        <div className="message-footer">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <small>{timestamp} · {message.role === 'assistant' ? 'Makima response' : 'Sent'}</small>
-            {message.role === 'assistant' && (
-              <div className="message-reactions" aria-label="Reactions">
-                {REACTION_OPTIONS.map((emoji) => (
-                  <button
-                    key={emoji}
-                    type="button"
-                    className={`reaction-btn ${activeReactions[emoji] ? 'active' : ''}`}
-                    onClick={() => handleReact(emoji)}
-                    title={`React with ${emoji}`}
-                    aria-label={`React with ${emoji}`}
-                  >
-                    <span>{emoji}</span>
-                    {Boolean(reactions[emoji]) && <small>{reactions[emoji]}</small>}
-                  </button>
-                ))}
-                {particles.map((p) => (
-                  <span
-                    key={p.id}
-                    className="floating-particle"
-                    style={{ '--drift-x': `${p.driftX}px` } as React.CSSProperties}
-                  >
-                    {p.emoji}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-          <div className="message-actions">
-            <Button onClick={() => onCopy(message.content, message.id)} disabled={!message.content} title="Copy message">
-              {copied ? <Check size={13} /> : <Copy size={13} />}
-              <span>{copied ? 'Copied' : 'Copy'}</span>
-            </Button>
-            {message.role === 'assistant' && (
-              <>
-                <Button onClick={toggleSpeech} title={speaking ? 'Stop reading aloud' : 'Read aloud'} className={speaking ? 'active' : ''}>
-                  {speaking ? <VolumeX size={13} /> : <Volume2 size={13} />}
-                  <span>{speaking ? 'Stop' : 'Listen'}</span>
-                </Button>
-                <Button onClick={() => setShowRaw(!showRaw)} title={showRaw ? 'Rendered view' : 'Raw markdown view'} className={showRaw ? 'active' : ''}>
-                  {showRaw ? <FileText size={13} /> : <Code2 size={13} />}
-                  <span>{showRaw ? 'Rendered' : 'Raw'}</span>
-                </Button>
-                <Button onClick={() => downloadMarkdown(message.content, message.id)} title="Download response as Markdown (.md)">
-                  <Download size={13} />
-                  <span>Export</span>
-                </Button>
-                <Button onClick={() => onSelectSuggestion?.('Can you explain and summarize this more simply?')} title="Explain simply">
-                  <Sparkles size={13} />
-                  <span>Simplify</span>
-                </Button>
-                <Button onClick={() => onSelectSuggestion?.('Can you provide more technical depth and code examples on this?')} title="Elaborate with deeper details">
-                  <Wand2 size={13} />
-                  <span>Deepen</span>
-                </Button>
-                <Button onClick={() => setBookmarked(!bookmarked)} title={bookmarked ? 'Bookmarked' : 'Bookmark this answer'} className={bookmarked ? 'active' : ''}>
-                  <Bookmark size={13} fill={bookmarked ? 'currentColor' : 'none'} />
-                  <span>{bookmarked ? 'Saved' : 'Save'}</span>
-                </Button>
-                <Button onClick={() => onRetry(message)} title="Retry this prompt">
-                  <RotateCcw size={13} />
-                  <span>Retry</span>
-                </Button>
-              </>
-            )}
-          </div>
-        </div>
-      )}
-    </div>
-  </article>;
+
+      {/* Action Bar */}
+      <footer className="mk-msg-actions">
+        <Button
+          onClick={handleCopyMessage}
+          title={copied ? 'Copied' : 'Copy response'}
+          aria-label="Copy response"
+        >
+          {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </Button>
+        {onRetry && !message.pending && (
+          <Button onClick={() => onRetry(message)} title="Retry response" aria-label="Retry response">
+            <RotateCcw size={13} aria-hidden="true" />
+            <span>Retry</span>
+          </Button>
+        )}
+        {message.pending && onStop && (
+          <Button
+            className="is-danger"
+            onClick={onStop}
+            title="Stop generation"
+            aria-label="Stop generation"
+          >
+            <Square size={13} aria-hidden="true" />
+            <span>Stop</span>
+          </Button>
+        )}
+      </footer>
+    </article>
+  );
 });
-
-

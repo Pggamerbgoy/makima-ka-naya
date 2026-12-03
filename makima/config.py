@@ -37,6 +37,30 @@ def resolve_path(path_val: str | Path, base_dir: Optional[Path] = None) -> Path:
     return p
 
 
+def resolve_brain_url(override_url: Optional[str] = None) -> str:
+    """
+    Canonical HTTP base URL resolver for the local Makima gateway/brain server.
+    Precedence: explicit override -> MAKIMA_BRAIN_URL -> gateway config + MAKIMA_PORT.
+    """
+    if override_url and str(override_url).strip():
+        return str(override_url).strip().rstrip("/")
+    env_url = (os.getenv("MAKIMA_BRAIN_URL") or "").strip().rstrip("/")
+    if env_url:
+        return env_url
+    try:
+        gw = getattr(get_settings(), "gateway", None)
+        host = str(getattr(gw, "host", None) or "127.0.0.1").strip()
+        if host in ("0.0.0.0", "::", "[::]", ""):
+            host = "127.0.0.1"
+        elif ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        env_port = (os.getenv("MAKIMA_PORT") or "").strip()
+        port = int(env_port) if env_port.isdigit() else int(getattr(gw, "port", 8080) or 8080)
+        return f"http://{host}:{port}"
+    except Exception:
+        return "http://127.0.0.1:8080"
+
+
 # -----------------------------------------------------------------------------
 # 2. Schema Sub-Models
 # -----------------------------------------------------------------------------
@@ -47,12 +71,24 @@ class AppConfig(BaseModel):
     env: str = "development"
     data_dir: str = "~/.makima"
     log_level: str = "INFO"
+    timezone: str = "local"
 
 
 class CircuitBreakerConfig(BaseModel):
     max_failures: int = 3
     cooldown_seconds: float = 30.0
     jitter: bool = True
+
+
+def _extract_first_api_key(raw: Optional[str]) -> Optional[str]:
+    """Extract the first non-empty API key from a single or comma-separated env value."""
+    if not raw:
+        return None
+    if "," in raw:
+        keys = [k.strip() for k in raw.split(",") if k.strip()]
+        return keys[0] if keys else None
+    stripped = raw.strip()
+    return stripped or None
 
 
 class BackendConfig(BaseModel):
@@ -70,11 +106,11 @@ class BackendConfig(BaseModel):
     def api_key(self) -> Optional[str]:
         """Dynamically fetch the API key from environment if configured."""
         if self.api_key_env:
-            raw = os.getenv(self.api_key_env)
-            if raw and "," in raw:
-                keys = [k.strip() for k in raw.split(",") if k.strip()]
-                return keys[0] if keys else None
-            return raw
+            resolved = _extract_first_api_key(os.getenv(self.api_key_env))
+            if resolved:
+                return resolved
+            if self.api_key_env == "GEMINI_API_KEY":
+                return _extract_first_api_key(os.getenv("GOOGLE_API_KEY"))
         return None
 
     @property
@@ -138,6 +174,16 @@ class GatewayConfig(BaseModel):
     security: GatewaySecurityConfig = Field(default_factory=GatewaySecurityConfig)
     platforms: GatewayPlatformsConfig = Field(default_factory=GatewayPlatformsConfig)
 
+    @property
+    def base_url(self) -> str:
+        """Derive a connectable HTTP base URL dynamically from configured host and port."""
+        host = (self.host or "127.0.0.1").strip()
+        if host in ("0.0.0.0", "::", "[::]", ""):
+            host = "127.0.0.1"
+        elif ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return f"http://{host}:{self.port}"
+
 
 class VectorSearchConfig(BaseModel):
     enabled: bool = True
@@ -149,6 +195,10 @@ class MemoryConfig(BaseModel):
     state_dir: str = "~/.makima/state"
     sqlite_path: str = "~/.makima/state/history.db"
     fts_enabled: bool = True
+    implicit_learning: bool = False
+    consolidation_idle_seconds: int = Field(default=60, ge=1, le=3600)
+    consolidation_min_user_turns: int = Field(default=4, ge=1, le=100)
+    consolidation_sweep_minutes: int = Field(default=10, ge=1, le=59)
     vector_search: VectorSearchConfig = Field(default_factory=VectorSearchConfig)
 
 
@@ -168,6 +218,8 @@ class BrowserToolsConfig(BaseModel):
     headless: bool = False
     stealth: bool = True
     cdp_endpoint: str = "http://localhost:9222"
+    ignore_https_errors: bool = False
+    allowed_domains: List[str] = Field(default_factory=list)
 
 
 class ConcurrencyToolsConfig(BaseModel):
@@ -186,12 +238,19 @@ class ConcurrencyToolsConfig(BaseModel):
 class ToolSelectionConfig(BaseModel):
     enabled: bool = True
     embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-    # High-recall semantic shortlist for the current ~68-tool catalogue. Missing-tool
-    # requests trigger a full-catalog recovery turn; low-confidence queries fail open.
-    # This avoids sending every schema on every request while keeping recall high.
+    # High-recall semantic shortlist for the current ~89-tool catalogue. Missing-tool
+    # discovery (`discover_tools`) and low-confidence fail-open preserve full reachability
+    # without sending every schema every turn.
     max_candidates: int = Field(default=32, ge=1)
+    high_confidence_candidates: int = Field(default=16, ge=1)
+    medium_confidence_candidates: int = Field(default=20, ge=1)
+    high_confidence_similarity: float = Field(default=0.55, ge=-1.0, le=1.0)
+    medium_confidence_similarity: float = Field(default=0.35, ge=-1.0, le=1.0)
     minimum_candidates: int = Field(default=20, ge=1)
-    minimum_similarity: float = Field(default=0.20, ge=-1.0, le=1.0)
+    minimum_similarity: float = Field(default=0.15, ge=-1.0, le=1.0)
+    per_intent_candidates: int = Field(default=5, ge=1)
+    llm_intent_decomposition: bool = True
+    synthetic_index_enabled: bool = True
 
 
 class ToolsConfig(BaseModel):
@@ -319,7 +378,7 @@ class MakimaSettings(BaseSettings):
         active = {}
         for name, b in self.providers.backends.items():
             if b.api_key_env:
-                active[b.api_key_env] = bool(os.getenv(b.api_key_env))
+                active[b.api_key_env] = bool(b.api_key)
         return active
 
 

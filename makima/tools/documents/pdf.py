@@ -8,8 +8,8 @@ Library-first: ReportLab with zero Microsoft Office / COM / external printer dep
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from typing import Any, Dict, List, Optional
+from xml.sax.saxutils import escape as _xml_escape
 
 import docx
 from reportlab.lib import colors
@@ -21,6 +21,11 @@ from makima.tools.filesystem.safe_io import resolve_safe_path
 from makima.tools.registry import tool
 
 logger = logging.getLogger(__name__)
+
+
+def _escape_pdf_text(value: Any) -> str:
+    """Escape XML special characters (&, <, >) before passing text to ReportLab Paragraph."""
+    return _xml_escape("" if value is None else str(value))
 
 
 def _build_pdf_styles() -> Dict[str, ParagraphStyle]:
@@ -115,6 +120,9 @@ def _build_pdf_styles() -> Dict[str, ParagraphStyle]:
     name="create_pdf_document",
     description="Creates a professional, publication-grade PDF document (.pdf) with headings, formatted paragraphs, bullet lists, and styled data tables without requiring Microsoft Word or Office.",
     tags=["documents", "pdf", "export"],
+    purpose="Generate standalone styled .pdf reports with headings, paragraphs, bullets, and tables.",
+    capabilities=["Headless PDF authoring via ReportLab with structured sections and tables"],
+    use_when=["Creating PDF reports or exporting research/summary findings to .pdf"],
 )
 def create_pdf_document(
     file_path: str,
@@ -149,7 +157,7 @@ def create_pdf_document(
 
     styles = _build_pdf_styles()
     story = [
-        Paragraph(title, styles["title"]),
+        Paragraph(_escape_pdf_text(title), styles["title"]),
         HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#3b82f6"), spaceAfter=14),
     ]
 
@@ -162,23 +170,23 @@ def create_pdf_document(
         level = int(section.get("level", 1))
         if heading:
             style_key = "h1" if level == 1 else "h2" if level == 2 else "h3"
-            story.append(Paragraph(str(heading), styles[style_key]))
+            story.append(Paragraph(_escape_pdf_text(heading), styles[style_key]))
 
         text = section.get("text")
         if text:
-            story.append(Paragraph(str(text), styles["body"]))
+            story.append(Paragraph(_escape_pdf_text(text), styles["body"]))
             total_paragraphs += 1
 
         paragraphs = section.get("paragraphs", [])
         for p in paragraphs:
             if p:
-                story.append(Paragraph(str(p), styles["body"]))
+                story.append(Paragraph(_escape_pdf_text(p), styles["body"]))
                 total_paragraphs += 1
 
         bullets = section.get("bullets", [])
         for b in bullets:
             if b:
-                story.append(Paragraph(f"&bull;&nbsp;&nbsp;{b}", styles["bullet"]))
+                story.append(Paragraph(f"&bull;&nbsp;&nbsp;{_escape_pdf_text(b)}", styles["bullet"]))
                 total_bullets += 1
 
         table_data = section.get("table")
@@ -188,9 +196,13 @@ def create_pdf_document(
             if headers or rows:
                 formatted_data = []
                 if headers:
-                    formatted_data.append([Paragraph(str(h), styles["table_header"]) for h in headers])
+                    formatted_data.append(
+                        [Paragraph(_escape_pdf_text(h), styles["table_header"]) for h in headers]
+                    )
                 for row in rows:
-                    formatted_data.append([Paragraph(str(c), styles["table_cell"]) for c in row])
+                    formatted_data.append(
+                        [Paragraph(_escape_pdf_text(c), styles["table_cell"]) for c in row]
+                    )
 
                 col_count = max(len(r) for r in formatted_data)
                 # Compute available printable width (letter = 612, margins = 54 + 54 = 108 -> 504 pt)
@@ -240,6 +252,9 @@ def create_pdf_document(
     name="convert_docx_to_pdf",
     description="Converts an existing Word document (.docx) into a high-quality PDF (.pdf) natively and headlessly without requiring Microsoft Word or Office.",
     tags=["documents", "pdf", "word", "conversion"],
+    purpose="Convert an existing .docx file into a styled .pdf natively without Office installed.",
+    capabilities=["Headless Word-to-PDF conversion preserving headings, lists, and tables"],
+    use_when=["Transforming a .docx deliverable into a shareable .pdf file"],
 )
 def convert_docx_to_pdf(
     docx_path: str,
@@ -278,26 +293,26 @@ def convert_docx_to_pdf(
             continue
         style_name = p.style.name.lower()
         if "title" in style_name:
-            story.append(Paragraph(text, styles["title"]))
+            story.append(Paragraph(_escape_pdf_text(text), styles["title"]))
             story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#3b82f6"), spaceAfter=14))
             seen_title = True
         elif "heading 1" in style_name:
-            story.append(Paragraph(text, styles["h1"]))
+            story.append(Paragraph(_escape_pdf_text(text), styles["h1"]))
         elif "heading 2" in style_name:
-            story.append(Paragraph(text, styles["h2"]))
+            story.append(Paragraph(_escape_pdf_text(text), styles["h2"]))
         elif "heading" in style_name:
-            story.append(Paragraph(text, styles["h3"]))
+            story.append(Paragraph(_escape_pdf_text(text), styles["h3"]))
         elif "list bullet" in style_name or text.startswith("- ") or text.startswith("• "):
             clean_b = text.lstrip("-•* ").strip()
-            story.append(Paragraph(f"&bull;&nbsp;&nbsp;{clean_b}", styles["bullet"]))
+            story.append(Paragraph(f"&bull;&nbsp;&nbsp;{_escape_pdf_text(clean_b)}", styles["bullet"]))
         else:
             if not seen_title:
                 # If first paragraph was plain text but formatted as title
-                story.append(Paragraph(text, styles["title"]))
+                story.append(Paragraph(_escape_pdf_text(text), styles["title"]))
                 story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#3b82f6"), spaceAfter=14))
                 seen_title = True
             else:
-                story.append(Paragraph(text, styles["body"]))
+                story.append(Paragraph(_escape_pdf_text(text), styles["body"]))
 
     # Convert any tables in the docx
     for t in doc_in.tables:
@@ -307,7 +322,7 @@ def convert_docx_to_pdf(
             for c in r.cells:
                 txt = c.text.strip()
                 cell_style = styles["table_header"] if row_idx == 0 else styles["table_cell"]
-                row_cells.append(Paragraph(txt, cell_style))
+                row_cells.append(Paragraph(_escape_pdf_text(txt), cell_style))
             table_data.append(row_cells)
 
         if table_data:

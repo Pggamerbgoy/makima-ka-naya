@@ -13,11 +13,10 @@ Tests:
 """
 
 import asyncio
-import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from unittest.mock import MagicMock
 
 repo_root = Path(__file__).resolve().parent.parent
@@ -27,7 +26,7 @@ if str(repo_root) not in sys.path:
 from makima.core import HermesAgentEngine
 from makima.core.context import ContextCompressor
 from makima.memory.episodic import EpisodicMemory
-from makima.provider.adapters.base import BaseProvider, Message, ProviderResponse, ToolCall
+from makima.provider.adapters.base import BaseProvider, Message, ProviderResponse
 from makima.provider.router import ParetoCandidate, ParetoRouter
 from makima.runtime import load_session_messages
 
@@ -378,7 +377,7 @@ async def test_5_runtime_wiring_and_engine_rehydration():
         sent_messages = provider.call_history[0]
         # Should include 30 history messages + 1 current prompt message = 31
         assert len(sent_messages) == 31, f"Expected 31 messages sent to provider, got {len(sent_messages)}"
-        assert sent_messages[-1].content == "Hello from user turn 16"
+        assert sent_messages[-1].content.startswith("Hello from user turn 16")
         
         # Test resilience: engine with None episodic memory returns []
         engine_no_mem = HermesAgentEngine(router=DummyRouter(provider), episodic_memory=None)

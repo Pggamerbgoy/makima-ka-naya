@@ -78,6 +78,8 @@ class BaseAdapter(ABC):
         self._security_manager = security_manager
         self._engine = engine
         self._is_connected: bool = False
+        self._tool_registry: Optional[Any] = None
+        self._tool_gateway: Optional[Any] = None
 
     @property
     @abstractmethod
@@ -111,6 +113,23 @@ class BaseAdapter(ABC):
             from makima.runtime import build_engine
             self._engine = build_engine()
         return self._engine
+
+    @property
+    def tool_registry(self) -> Any:
+        """Cached CapabilityToolRegistry instance for chat profile."""
+        if self._tool_registry is None:
+            from makima.runtime import build_registry
+            from makima.tools.registry import CapabilityToolRegistry
+            self._tool_registry = CapabilityToolRegistry(build_registry(), profile="chat")
+        return self._tool_registry
+
+    @property
+    def tool_gateway(self) -> Any:
+        """Cached ToolExecutionGateway wrapping the adapter's tool registry."""
+        if self._tool_gateway is None:
+            from makima.tools.selection import ToolExecutionGateway
+            self._tool_gateway = ToolExecutionGateway(self.tool_registry, approval_policy="fail_closed")
+        return self._tool_gateway
 
     @abstractmethod
     async def start(self) -> None:
@@ -165,13 +184,11 @@ class BaseAdapter(ABC):
         and returns the engine's final response content.
         """
         try:
-            from makima.runtime import build_registry
-            from makima.tools.registry import CapabilityToolRegistry
-            reg = CapabilityToolRegistry(build_registry(), profile="chat")
+            gateway = self.tool_gateway
             result = await self.engine.run(
                 prompt=query,
-                tools=reg,
-                tool_executor=reg.execute,
+                tools=gateway,
+                tool_executor=gateway.execute,
                 session_id=f"gateway:{self.name}:{str(user_id)[:160]}",
             )
             return result.content

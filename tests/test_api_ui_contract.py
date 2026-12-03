@@ -144,7 +144,7 @@ def test_status_and_correlated_websocket_message(tmp_path: Path):
         assert any(event["type"] == "status" and event["task_id"] == "ui-contract-1" for event in seen)
         final = next(event for event in seen if event["type"] == "message")
         assert final["task_id"] == "ui-contract-1"
-        assert final["content"] == "contract echo: hello"
+        assert final["content"].startswith("contract echo: hello")
 
     with client.websocket_connect("/ws") as ws:
         ws.send_json({

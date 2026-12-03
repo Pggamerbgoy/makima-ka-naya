@@ -7,10 +7,12 @@ Zero-Hardcoding Guarantee: Fully dynamic window discovery, placement introspecti
 from __future__ import annotations
 
 import contextlib
+import ctypes
+from ctypes import wintypes
 import logging
+import os
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-import ctypes
 import psutil
 import win32api
 import win32con
@@ -22,6 +24,18 @@ from makima.tools.registry import tool
 
 logger = logging.getLogger(__name__)
 
+_win_user32 = None
+_win_kernel32 = None
+if os.name == "nt" and hasattr(ctypes, "WinDLL"):
+    _win_user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _win_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _win_kernel32.GetCurrentThreadId.argtypes = []
+    _win_kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    _win_user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+    _win_user32.GetThreadDesktop.restype = wintypes.HANDLE
+    _win_user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
+    _win_user32.SetThreadDesktop.restype = wintypes.BOOL
+
 
 @contextlib.contextmanager
 def _open_interactive_desktop() -> Iterator[Any]:
@@ -31,6 +45,8 @@ def _open_interactive_desktop() -> Iterator[Any]:
     across different execution contexts and sessions.
     """
     desk = None
+    prev_desk = None
+    switched = False
     try:
         desk = win32service.OpenDesktop("default", 0, False, win32con.GENERIC_ALL)
     except Exception as exc:
@@ -41,13 +57,29 @@ def _open_interactive_desktop() -> Iterator[Any]:
             logger.debug("Could not open 'default' desktop with GENERIC_READ: %s", exc2)
 
     try:
-        if desk is not None:
+        if desk is not None and _win_user32 is not None and _win_kernel32 is not None:
+            try:
+                prev_desk = _win_user32.GetThreadDesktop(_win_kernel32.GetCurrentThreadId())
+            except Exception as prev_exc:
+                logger.debug("GetThreadDesktop notice: %s", prev_exc)
             try:
                 desk.SetThreadDesktop()
+                switched = True
             except Exception as desk_exc:
                 logger.debug("SetThreadDesktop notice: %s", desk_exc)
         yield desk
     finally:
+        if switched and prev_desk:
+            try:
+                if not _win_user32.SetThreadDesktop(prev_desk):
+                    logger.debug("Restore SetThreadDesktop failed (err=%s)", ctypes.get_last_error())
+            except Exception as restore_exc:
+                logger.debug("Restore SetThreadDesktop notice: %s", restore_exc)
+        if desk is not None:
+            try:
+                desk.CloseDesktop()
+            except Exception as close_exc:
+                logger.debug("CloseDesktop notice: %s", close_exc)
         desk = None
 
 
@@ -383,3 +415,169 @@ def maximize_window(
                 "title": title,
                 "error": f"Failed to maximize window: {exc}",
             }
+
+
+def _get_work_area() -> Tuple[int, int, int, int]:
+    """Returns (left, top, width, height) of usable desktop screen excluding taskbar."""
+    if hasattr(ctypes, "windll"):
+        try:
+            class RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long),
+                    ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long),
+                ]
+            rc = RECT()
+            # SPI_GETWORKAREA = 0x0030
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rc), 0):
+                return rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top
+        except Exception:
+            pass
+    try:
+        w = win32api.GetSystemMetrics(win32con.SM_CXSCREEN)
+        h = win32api.GetSystemMetrics(win32con.SM_CYSCREEN)
+        return 0, 0, w, h
+    except Exception:
+        return 0, 0, 1920, 1080
+
+
+@tool(
+    name="snap_window",
+    description=(
+        "Position, resize, or snap a desktop window to a layout on the physical screen. "
+        "Supported positions: 'left' (left half 50%), 'right' (right half 50%), 'top' (top half), 'bottom' (bottom half), "
+        "'top_left', 'top_right', 'bottom_left', 'bottom_right' (quadrants), 'center' (centered 70%), "
+        "or custom pixel coordinates (x, y, width, height)."
+    ),
+    tags=["os", "windows", "gui", "layout"],
+)
+def snap_window(
+    title_query: Optional[str] = None,
+    hwnd: Optional[int] = None,
+    position: str = "left",
+    x: Optional[int] = None,
+    y: Optional[int] = None,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Snap or move a window to a layout preset or exact screen coordinates.
+
+    Args:
+        title_query: Substring or title of the window to snap.
+        hwnd: Specific window HWND.
+        position: Layout preset ('left', 'right', 'top', 'bottom', 'top_left', 'top_right', 'bottom_left', 'bottom_right', 'center', 'custom').
+        x: Optional custom left pixel offset.
+        y: Optional custom top pixel offset.
+        width: Optional custom width in pixels.
+        height: Optional custom height in pixels.
+
+    Returns:
+        Dict reporting success, window title, HWND, and new window bounds.
+    """
+    with _open_interactive_desktop():
+        target_hwnd, title, err = _find_target_window(title_query=title_query, hwnd=hwnd)
+        if target_hwnd is None or err:
+            return {"success": False, "error": err}
+
+        try:
+            # Restore window if minimized or maximized
+            if _resolve_window_state(target_hwnd) in ("minimized", "maximized"):
+                win32gui.ShowWindow(target_hwnd, win32con.SW_RESTORE)
+
+            work_x, work_y, work_w, work_h = _get_work_area()
+            pos = (position or "left").strip().lower()
+
+            # Calculate target bounding box
+            if x is not None and y is not None and width is not None and height is not None:
+                if width <= 0 or height <= 0:
+                    return {
+                        "success": False,
+                        "hwnd": target_hwnd,
+                        "title": title,
+                        "error": f"Custom width and height must be positive (got {width}x{height}).",
+                    }
+                new_x, new_y, new_w, new_h = x, y, width, height
+            elif pos in ("left", "left_half", "left-half"):
+                new_x = work_x
+                new_y = work_y
+                new_w = work_w // 2
+                new_h = work_h
+            elif pos in ("right", "right_half", "right-half"):
+                new_x = work_x + (work_w // 2)
+                new_y = work_y
+                new_w = work_w - (work_w // 2)
+                new_h = work_h
+            elif pos in ("top", "top_half", "top-half"):
+                new_x = work_x
+                new_y = work_y
+                new_w = work_w
+                new_h = work_h // 2
+            elif pos in ("bottom", "bottom_half", "bottom-half"):
+                new_x = work_x
+                new_y = work_y + (work_h // 2)
+                new_w = work_w
+                new_h = work_h - (work_h // 2)
+            elif pos in ("top_left", "top-left", "topleft"):
+                new_x = work_x
+                new_y = work_y
+                new_w = work_w // 2
+                new_h = work_h // 2
+            elif pos in ("top_right", "top-right", "topright"):
+                new_x = work_x + (work_w // 2)
+                new_y = work_y
+                new_w = work_w - (work_w // 2)
+                new_h = work_h // 2
+            elif pos in ("bottom_left", "bottom-left", "bottomleft"):
+                new_x = work_x
+                new_y = work_y + (work_h // 2)
+                new_w = work_w // 2
+                new_h = work_h - (work_h // 2)
+            elif pos in ("bottom_right", "bottom-right", "bottomright"):
+                new_x = work_x + (work_w // 2)
+                new_y = work_y + (work_h // 2)
+                new_w = work_w - (work_w // 2)
+                new_h = work_h - (work_h // 2)
+            elif pos in ("center", "centered"):
+                new_w = int(work_w * 0.70)
+                new_h = int(work_h * 0.75)
+                new_x = work_x + ((work_w - new_w) // 2)
+                new_y = work_y + ((work_h - new_h) // 2)
+            else:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Unknown position preset '{position}'. "
+                        "Supported: 'left', 'right', 'top', 'bottom', 'top_left', 'top_right', "
+                        "'bottom_left', 'bottom_right', 'center', or custom x/y/width/height."
+                    ),
+                }
+
+            # Move and resize window
+            win32gui.MoveWindow(target_hwnd, new_x, new_y, new_w, new_h, True)
+            win32gui.BringWindowToTop(target_hwnd)
+            win32gui.SetForegroundWindow(target_hwnd)
+
+            return {
+                "success": True,
+                "hwnd": target_hwnd,
+                "title": title,
+                "position": pos,
+                "rect": {
+                    "x": new_x,
+                    "y": new_y,
+                    "width": new_w,
+                    "height": new_h,
+                },
+                "message": f"Successfully snapped '{title}' to {pos} layout ({new_w}x{new_h} at ({new_x}, {new_y})).",
+            }
+        except Exception as exc:
+            logger.exception("Failed to snap window %s: %s", target_hwnd, exc)
+            return {
+                "success": False,
+                "hwnd": target_hwnd,
+                "title": title,
+                "error": f"Failed to snap window: {exc}",
+            }
+

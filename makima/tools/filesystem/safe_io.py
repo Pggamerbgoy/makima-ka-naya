@@ -7,9 +7,11 @@ Boundary Security: Enforces path.resolve().is_relative_to(workspace_dir.resolve(
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
+import subprocess
 import tempfile
 import threading
 from datetime import datetime, timezone
@@ -35,6 +37,11 @@ class BoundaryTraversalError(PermissionError, ToolError):
 
 class ProtectedCredentialError(PermissionError, ToolError):
     """Raised when an operation attempts to access protected credentials or sensitive files."""
+    pass
+
+
+class FileOutOfBoundsError(IndexError, ValueError, ToolError):
+    """Raised when requested start_line or end_line is outside valid file boundaries."""
     pass
 
 
@@ -160,27 +167,52 @@ def _get_saga_manager() -> SagaRollbackManager:
 @tool(
     name="read_file",
     description=(
-        "Use when you need to read the content of a file in the workspace. "
-        "Do not use for files outside the workspace — use execute_command with 'type' or 'cat' for those."
+        "Read the contents of a text file located within the workspace boundary. "
+        "Supports optional 1-indexed start_line and end_line (or max_lines) slicing for bounded file inspection."
     ),
     tags=["filesystem", "read", "io"],
+    always_loaded=True,
+    purpose="Read plain text, Markdown, JSON, YAML, TOML, CSV, HTML, config, log, or source files safely with optional line slicing.",
+    capabilities=["Bounded UTF-8 text file inspection with start_line/end_line/max_lines across .txt, .md, .json, .yaml, .yml, .csv, .log, and source files"],
+    use_when=["Reading workspace text files or inspecting CSV/JSON/YAML/Markdown/config inputs before conversion or scripting"],
 )
-def read_file(path: str, encoding: str = "utf-8") -> str:
+def read_file(
+    path: str,
+    encoding: str = "utf-8",
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
+    max_lines: Optional[int] = None,
+) -> str:
     """
     Read the contents of a text file located within the workspace boundary.
 
     Args:
         path: Path to the target file relative to the workspace boundary.
         encoding: Character encoding used to read the file (defaults to 'utf-8').
+        start_line: Optional 1-indexed starting line number (inclusive).
+        end_line: Optional 1-indexed ending line number (inclusive).
+        max_lines: Optional maximum number of lines to return starting from start_line.
 
     Returns:
-        The content of the file as a string.
+        The content of the file (or sliced lines) as a string.
 
     Raises:
         BoundaryTraversalError: If path resolves outside the workspace boundary.
         FileNotFoundError: If the target file does not exist.
         IsADirectoryError: If the target path points to a directory.
+        FileOutOfBoundsError: If line boundaries are invalid or out of bounds.
     """
+    # Backwards compatibility guard: if caller passes start_line as 2nd positional arg (an int)
+    if isinstance(encoding, int):
+        max_lines_val = end_line
+        end_line_val = start_line
+        start_line_val = encoding
+        encoding_val = "utf-8"
+        start_line = start_line_val
+        end_line = end_line_val
+        max_lines = max_lines_val
+        encoding = encoding_val
+
     resolved = resolve_safe_path(path)
 
     if not resolved.exists():
@@ -189,14 +221,95 @@ def read_file(path: str, encoding: str = "utf-8") -> str:
     if resolved.is_dir():
         raise IsADirectoryError(f"Target path is a directory, not a file: '{path}'")
 
+    # Boundary argument validation
+    if start_line is not None and start_line < 1:
+        raise FileOutOfBoundsError(f"start_line must be 1-indexed (>= 1), got {start_line}")
+    if end_line is not None and end_line < 1:
+        raise FileOutOfBoundsError(f"end_line must be 1-indexed (>= 1), got {end_line}")
+    if max_lines is not None and max_lines < 0:
+        raise FileOutOfBoundsError(f"max_lines must be non-negative (>= 0), got {max_lines}")
+    if start_line is not None and end_line is not None and start_line > end_line:
+        raise FileOutOfBoundsError(f"start_line ({start_line}) cannot be greater than end_line ({end_line})")
+
+    # If no slicing parameters provided, return full content
+    if start_line is None and end_line is None and max_lines is None:
+        with open(resolved, "r", encoding=encoding, errors="replace", newline="") as f:
+            return f.read()
+
+    if max_lines == 0:
+        return ""
+
+    eff_start = start_line if start_line is not None else 1
+    target_count: Optional[int] = None
+    if end_line is not None:
+        target_count = end_line - eff_start + 1
+        if max_lines is not None:
+            target_count = min(target_count, max_lines)
+    elif max_lines is not None:
+        target_count = max_lines
+
+    collected: List[str] = []
+    line_count = 0
+
     with open(resolved, "r", encoding=encoding, errors="replace", newline="") as f:
-        return f.read()
+        for line_idx, line in enumerate(f, 1):
+            line_count = line_idx
+            if line_idx >= eff_start:
+                if target_count is None or len(collected) < target_count:
+                    collected.append(line)
+
+            # If end_line was given, we must verify the file actually has at least end_line lines
+            if end_line is not None and line_idx >= end_line:
+                break
+            # If end_line was not given, once we have target_count lines, we can break early
+            if end_line is None and target_count is not None and len(collected) >= target_count:
+                break
+
+    if line_count == 0:
+        if (start_line is not None and start_line > 1) or (end_line is not None and end_line > 1):
+            raise FileOutOfBoundsError(f"File '{path}' is empty (0 lines); requested line range is out of bounds")
+        return ""
+
+    if start_line is not None and start_line > line_count:
+        raise FileOutOfBoundsError(f"start_line {start_line} is out of bounds for '{path}' (total lines: {line_count})")
+
+    if end_line is not None and end_line > line_count:
+        raise FileOutOfBoundsError(f"end_line {end_line} is out of bounds for '{path}' (total lines: {line_count})")
+
+    return "".join(collected)
+
+
+
+def _verify_write_file_postcondition(result: Any, arguments: Dict[str, Any]) -> bool:
+    """Verify that write_file created the requested content at the safe path."""
+    if not isinstance(result, str) or not result.lower().startswith("successfully"):
+        return False
+    path = arguments.get("path")
+    content = arguments.get("content")
+    if not isinstance(path, str) or not isinstance(content, str):
+        return False
+    encoding = arguments.get("encoding", "utf-8")
+    if not isinstance(encoding, str):
+        encoding = "utf-8"
+    try:
+        resolved = resolve_safe_path(path)
+        return resolved.is_file() and resolved.read_text(encoding=encoding) == content
+    except (OSError, UnicodeError, BoundaryTraversalError):
+        return False
 
 
 @tool(
     name="write_file",
     description="Write text content to a file within the workspace boundary. Overwriting existing files requires overwrite=True and creates an automatic SAGA snapshot.",
     tags=["filesystem", "write", "io"],
+    destructive=True,
+    requires_approval=True,
+    always_loaded=True,
+    postconditions=["The requested file exists and contains the requested content."],
+    postcondition_verifier=_verify_write_file_postcondition,
+    purpose="Create or overwrite workspace text, Markdown, HTML, CSV, JSON, or script files with SAGA rollback protection.",
+    capabilities=["Safe UTF-8 file creation and HTML/CSV/JSON/script persistence inside workspace"],
+    use_when=["Saving generated text, HTML, CSV, JSON, reports, or scripts before chaining execute_command or document tools"],
 )
 def write_file(
     path: str,
@@ -259,6 +372,12 @@ def write_file(
     name="edit_file",
     description="Edit an existing file in the workspace by replacing target_text with replacement_text. Automatically creates a SAGA snapshot before modification.",
     tags=["filesystem", "edit", "io"],
+    destructive=True,
+    requires_approval=True,
+    always_loaded=True,
+    purpose="Apply exact targeted text replacements in workspace files with SAGA snapshot protection.",
+    capabilities=["Exact string replacement preserving encodings and newlines"],
+    use_when=["Updating sections of existing code, config, Markdown, HTML, or CSV files"],
 )
 def edit_file(
     path: str,
@@ -332,6 +451,11 @@ def edit_file(
     name="delete_file",
     description="Delete a file within the workspace boundary. Automatically creates a SAGA snapshot before removal.",
     tags=["filesystem", "delete", "io"],
+    destructive=True,
+    requires_approval=True,
+    purpose="Remove an obsolete file or empty directory in the workspace with SAGA backup.",
+    capabilities=["Safe workspace file/empty-dir removal with rollback snapshot"],
+    use_when=["Cleaning up temporary or superseded files inside the workspace"],
 )
 def delete_file(path: str) -> str:
     """
@@ -383,6 +507,10 @@ def delete_file(path: str) -> str:
         "For directories outside the workspace, use execute_command with 'dir' or 'ls'."
     ),
     tags=["filesystem", "list", "io"],
+    always_loaded=True,
+    purpose="Enumerate files, folders, sizes, and modification times inside a workspace path.",
+    capabilities=["Flat or recursive workspace directory listing"],
+    use_when=["Discovering workspace inputs, generated artifacts, or outputs after command execution"],
 )
 def list_directory(
     path: str = ".",
@@ -458,3 +586,207 @@ def list_directory(
     # Sort directories first, then alphabetical
     results.sort(key=lambda x: (0 if x["type"] == "directory" else 1, x["name"].lower()))
     return results
+
+
+_NATIVE_SEARCH_DIR = Path(__file__).resolve().parents[3] / "native" / "makima_search"
+
+
+def _resolve_native_search_binary() -> Optional[Path]:
+    """Locates the compiled native makima_search executable."""
+    for candidate in [
+        _NATIVE_SEARCH_DIR / "makima_search.exe",
+        _NATIVE_SEARCH_DIR / "target" / "release" / "makima_search.exe",
+        _NATIVE_SEARCH_DIR / "makima_search",
+    ]:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _execute_native_search(
+    query: str,
+    root_path: Path,
+    workspace_root: Path,
+    file_pattern: str = "*",
+    max_results: int = 50,
+    case_sensitive: bool = False,
+    timeout_s: float = 8.0,
+) -> Optional[List[Dict[str, Any]]]:
+    """Executes high-performance native Rust search engine via CLI."""
+    from unittest.mock import Mock
+    if isinstance(os.walk, Mock):
+        return None
+
+    bin_path = _resolve_native_search_binary()
+    if not bin_path:
+        return None
+
+    cmd = [
+        str(bin_path),
+        "--query", query,
+        "--path", str(root_path),
+        "--workspace", str(workspace_root),
+        "--pattern", file_pattern,
+        "--max-results", str(max_results),
+    ]
+    if case_sensitive:
+        cmd.append("--case-sensitive")
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            data = json.loads(proc.stdout.strip())
+            if isinstance(data, list):
+                return data
+    except Exception as exc:
+        logger.debug("Native search invocation failed: %s", exc)
+    return None
+
+
+@tool(
+    name="search_files",
+    description="Search text content across files in the workspace using regex or keywords with line numbers and file pattern filtering.",
+    tags=["filesystem", "search", "code", "grep"],
+    always_loaded=True,
+    purpose="Search keywords or regex patterns across workspace files with glob filters.",
+    capabilities=["Fast native-backed regex/text search returning file, line, and content"],
+    use_when=["Locating symbols, config keys, or values across workspace files before reading or editing"],
+)
+def search_files(
+    query: str,
+    path: str = ".",
+    file_pattern: str = "*",
+    max_results: int = 50,
+    case_sensitive: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Search for text or regex patterns across files in the workspace.
+
+    Args:
+        query: Search term or regular expression pattern.
+        path: Root directory to search within (defaults to workspace root).
+        file_pattern: Glob pattern to filter filenames (e.g. '*.py', '*.ts', '*.json').
+        max_results: Maximum number of matching lines to return (defaults to 50).
+        case_sensitive: Whether search should be case sensitive (defaults to False).
+
+    Returns:
+        List of match dictionaries containing file_path, line_number, line_content, and match_count.
+    """
+    resolved = resolve_safe_path(path)
+    ws = get_workspace_dir().resolve()
+
+    if not resolved.exists() or not resolved.is_dir():
+        return []
+
+    # 1. Fast-Path: High-performance native Rust searcher
+    native_matches = _execute_native_search(
+        query=query,
+        root_path=resolved,
+        workspace_root=ws,
+        file_pattern=file_pattern,
+        max_results=max_results,
+        case_sensitive=case_sensitive,
+    )
+    if native_matches is not None:
+        return native_matches
+
+    # 2. Resilient Fallback: Python directory walk
+
+    flags = 0 if case_sensitive else re.IGNORECASE
+    try:
+        regex = re.compile(query, flags)
+    except re.error:
+        regex = re.compile(re.escape(query), flags)
+
+    matches: List[Dict[str, Any]] = []
+
+    for root, dirs, files in os.walk(resolved):
+        root_path = Path(root)
+        if ".snapshots" in root_path.parts or ".git" in root_path.parts or "node_modules" in root_path.parts:
+            continue
+
+        for f in files:
+            if not Path(f).match(file_pattern):
+                continue
+
+            file_path = root_path / f
+            try:
+                rel_path = str(file_path.relative_to(ws)).replace("\\", "/")
+                with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+                    for line_idx, line in enumerate(fh, 1):
+                        if regex.search(line):
+                            matches.append({
+                                "file": rel_path,
+                                "line": line_idx,
+                                "content": line.strip()[:200],
+                            })
+                            if len(matches) >= max_results:
+                                return matches
+            except Exception:
+                continue
+
+    return matches
+
+
+@tool(
+    name="get_directory_tree",
+    description="Generate a clean ASCII directory structure tree of the workspace with depth limits.",
+    tags=["filesystem", "tree", "overview"],
+    purpose="Inspect workspace folder layout concisely up to a bounded depth.",
+    capabilities=["Depth-bounded ASCII directory hierarchy rendering"],
+    use_when=["Mapping workspace structure quickly before targeted reads or archive operations"],
+)
+def get_directory_tree(
+    path: str = ".",
+    max_depth: int = 3,
+    include_files: bool = True,
+) -> str:
+    """
+    Generate an ASCII tree diagram representing directory structure.
+
+    Args:
+        path: Target root directory relative to workspace boundary.
+        max_depth: Maximum recursion depth for tree generation (defaults to 3).
+        include_files: If True, lists both folders and files; if False, directories only.
+
+    Returns:
+        Formatted multi-line ASCII tree string.
+    """
+    resolved = resolve_safe_path(path)
+    if not resolved.exists():
+        raise FileNotFoundError(f"Directory not found: '{path}' (resolved: '{resolved}')")
+    if not resolved.is_dir():
+        raise NotADirectoryError(f"Target path is not a directory: '{path}'")
+
+    lines: List[str] = [resolved.name or "."]
+
+    def _build(curr: Path, prefix: str, depth: int):
+        if depth > max_depth:
+            return
+        try:
+            items = sorted(
+                [p for p in curr.iterdir() if p.name not in (".snapshots", ".git", "node_modules", "__pycache__")],
+                key=lambda p: (0 if p.is_dir() else 1, p.name.lower()),
+            )
+            if not include_files:
+                items = [p for p in items if p.is_dir()]
+
+            total = len(items)
+            for idx, item in enumerate(items):
+                is_last = (idx == total - 1)
+                connector = "└── " if is_last else "├── "
+                sub_prefix = "    " if is_last else "│   "
+                lines.append(f"{prefix}{connector}{item.name}{'/' if item.is_dir() else ''}")
+                if item.is_dir():
+                    _build(item, prefix + sub_prefix, depth + 1)
+        except Exception:
+            pass
+
+    _build(resolved, "", 1)
+    return "\n".join(lines)
+

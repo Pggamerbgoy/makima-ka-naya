@@ -7,6 +7,7 @@ Zero-Hardcoding Guarantee: Configurable pattern matrices with dynamic regex comp
 from __future__ import annotations
 
 import collections
+from html.parser import HTMLParser
 import logging
 import math
 import re
@@ -80,6 +81,14 @@ class Guardrails:
         re.compile(r"\bAKIA[0-9A-Z]{16}\b"),          # AWS Access Key ID
         re.compile(r"-----BEGIN (?:[A-Z0-9_-]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9_-]+ )?PRIVATE KEY-----"), # Private Keys
         re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), # JWT Tokens
+    ]
+
+    # Lightweight fallback PII patterns keep redaction effective when the
+    # optional Presidio package is unavailable (common in local installs).
+    PII_REGEX_PATTERNS: List[Tuple[Pattern[str], str]] = [
+        (re.compile(r"\b(?:\d[ -]?){13,19}\b"), "<CREDIT_CARD>"),
+        (re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE), "<EMAIL_ADDRESS>"),
+        (re.compile(r"(?<![\w.])(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?![\w.])"), "<IP_ADDRESS>"),
     ]
 
     # Tools that execute commands or code and require safety interception
@@ -174,7 +183,8 @@ class Guardrails:
             return
 
         tool_clean = tool_name.lower().strip()
-        if tool_clean in self.COMMAND_EXECUTION_TOOLS:
+        tool_short = tool_clean.split(":")[-1].strip() if ":" in tool_clean else tool_clean
+        if tool_clean in self.COMMAND_EXECUTION_TOOLS or tool_short in self.COMMAND_EXECUTION_TOOLS:
             # Common argument names for commands across various implementations
             for key in ("command", "cmd", "script", "query", "sql"):
                 if key in arguments and isinstance(arguments[key], str):
@@ -260,7 +270,11 @@ class Guardrails:
         for pattern in self.SECRET_REGEX_PATTERNS:
             result = pattern.sub("[REDACTED_SECRET]", result)
 
-        # 3. Entropy-based token redaction
+        # 3. Preserve a useful privacy baseline even without Presidio.
+        for pattern, replacement in self.PII_REGEX_PATTERNS:
+            result = pattern.sub(replacement, result)
+
+        # 4. Entropy-based token redaction
         def _replace_high_entropy(match: re.Match) -> str:
             word = match.group(0)
             if (
@@ -290,6 +304,282 @@ class Guardrails:
             f"{content}\n"
             f"</untrusted_external_content>"
         )
+
+
+_INVISIBLE_TEXT_RE = re.compile(
+    r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad\u034f\u061c\u180e"
+    r"\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"\U000e0000-\U000e007f]"
+)
+
+_HIDDEN_STYLE_RE = re.compile(
+    r"(?:display\s*:\s*none\b"
+    r"|visibility\s*:\s*(?:hidden|collapse)\b"
+    r"|opacity\s*:\s*0(?:\.0+)?(?:\s*!\s*important)?(?:\s*;|\s*$)"
+    r"|font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?(?:\s*!\s*important)?(?:\s*;|\s*$)"
+    r"|color\s*:\s*transparent\b"
+    r"|text-indent\s*:\s*-\d{3,}"
+    r"|(?:left|top|margin-left|margin-top)\s*:\s*-\d{3,}"
+    r"|clip\s*:\s*rect\(\s*0(?:px|pt|em|rem|%)?\s*(?:,\s*0(?:px|pt|em|rem|%)?\s*){3}\)"
+    r"|clip-path\s*:\s*inset\(\s*(?:100%|50%)"
+    r"|transform\s*:\s*scale\(\s*0(?:\.0+)?\s*\)"
+    r"|max-(?:width|height)\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?(?:\s*!\s*important)?(?:\s*;|\s*$))",
+    re.IGNORECASE,
+)
+
+_ZERO_SIZE_RE = re.compile(
+    r"\b(?:width|height)\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?(?:\s*!\s*important)?(?:\s*;|\s*$)",
+    re.IGNORECASE,
+)
+_OVERFLOW_HIDDEN_RE = re.compile(r"\boverflow(?:-[xy])?\s*:\s*hidden\b", re.IGNORECASE)
+_STYLE_RULE_RE = re.compile(r"([^{}]+)\{([^}]*)\}")
+_SIMPLE_CLASS_SEL_RE = re.compile(r"(?:[a-z0-9*]+\s*)?\.([A-Za-z_-][A-Za-z0-9_-]*)$")
+_SIMPLE_ID_SEL_RE = re.compile(r"(?:[a-z0-9*]+\s*)?#([A-Za-z_-][A-Za-z0-9_-]*)$")
+_URL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _style_is_hidden(style_text: str) -> bool:
+    clean_style = re.sub(r"/\*[\s\S]*?\*/", "", style_text or "").strip()
+    if not clean_style:
+        return False
+    if _HIDDEN_STYLE_RE.search(clean_style):
+        return True
+    if _ZERO_SIZE_RE.search(clean_style) and _OVERFLOW_HIDDEN_RE.search(clean_style):
+        return True
+    return False
+
+
+class _UntrustedHTMLSanitizer(HTMLParser):
+    """Extracts visible text from untrusted HTML while discarding scripts, styles, comments, and hidden nodes."""
+
+    _DROP_TAGS: Set[str] = {
+        "script", "style", "noscript", "template", "iframe",
+        "svg", "object", "embed", "head", "title",
+    }
+    _VOID_TAGS: Set[str] = {
+        "area", "base", "br", "col", "embed", "hr", "img",
+        "input", "link", "meta", "param", "source", "track", "wbr",
+    }
+    _BLOCK_TAGS: Set[str] = {
+        "address", "article", "aside", "blockquote", "br", "dd", "div",
+        "dl", "dt", "figcaption", "figure", "footer", "form", "h1", "h2",
+        "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol",
+        "p", "pre", "section", "table", "td", "th", "tr", "ul",
+    }
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._stack: List[Tuple[str, bool]] = []
+        self._chunks: List[str] = []
+        self._capturing_style = False
+        self._style_chunks: List[str] = []
+        self._hidden_classes: Set[str] = set()
+        self._hidden_ids: Set[str] = set()
+
+    def _is_hidden_now(self) -> bool:
+        return any(hidden for _, hidden in self._stack)
+
+    def _register_style_rules(self, css_text: str) -> None:
+        cleaned_css = re.sub(r"/\*[\s\S]*?\*/", "", css_text or "")
+        for selectors_raw, decls in _STYLE_RULE_RE.findall(cleaned_css):
+            if not _style_is_hidden(decls):
+                continue
+            for sel in selectors_raw.split(","):
+                s = sel.strip()
+                cls_m = _SIMPLE_CLASS_SEL_RE.fullmatch(s)
+                if cls_m:
+                    self._hidden_classes.add(cls_m.group(1).lower())
+                    continue
+                id_m = _SIMPLE_ID_SEL_RE.fullmatch(s)
+                if id_m:
+                    self._hidden_ids.add(id_m.group(1).lower())
+
+    def _attr_is_hidden(self, attrs: List[Tuple[str, Optional[str]]]) -> bool:
+        for key, value in attrs:
+            k = (key or "").strip().lower()
+            v = (value or "").strip().lower()
+            if k == "hidden" and v in ("", "hidden", "true", "1"):
+                return True
+            if k == "aria-hidden" and v == "true":
+                return True
+            if k == "type" and v == "hidden":
+                return True
+            if k == "style" and _style_is_hidden(v):
+                return True
+            if k == "class" and self._hidden_classes:
+                if any(tok in self._hidden_classes for tok in v.split()):
+                    return True
+            if k == "id" and self._hidden_ids and v in self._hidden_ids:
+                return True
+        return False
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if t == "style":
+            self._capturing_style = True
+            self._style_chunks.clear()
+        is_hidden = t in self._DROP_TAGS or self._attr_is_hidden(attrs)
+        if t in self._BLOCK_TAGS and not self._is_hidden_now() and not is_hidden:
+            self._chunks.append("\n")
+        if t not in self._VOID_TAGS:
+            self._stack.append((t, is_hidden))
+
+    def handle_startendtag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if t in self._BLOCK_TAGS and not self._is_hidden_now() and not self._attr_is_hidden(attrs):
+            self._chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "style" and self._capturing_style:
+            self._capturing_style = False
+            self._register_style_rules("".join(self._style_chunks))
+            self._style_chunks.clear()
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == t:
+                was_hidden = any(h for _, h in self._stack[idx:])
+                del self._stack[idx:]
+                if t in self._BLOCK_TAGS and not was_hidden and not self._is_hidden_now():
+                    self._chunks.append("\n")
+                break
+
+    def handle_data(self, data: str) -> None:
+        if self._capturing_style and data:
+            self._style_chunks.append(data)
+            return
+        if data and not self._is_hidden_now():
+            self._chunks.append(data)
+
+    def handle_comment(self, data: str) -> None:
+        # Discard all HTML comments so hidden prompt injections are never surfaced
+        return
+
+    def get_text(self) -> str:
+        joined = "".join(self._chunks)
+        cleaned = strip_invisible_text(joined)
+        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in cleaned.splitlines()]
+        collapsed = "\n".join(lines)
+        collapsed = re.sub(r"\n{3,}", "\n\n", collapsed)
+        return collapsed.strip()
+
+
+def strip_invisible_text(text: Optional[str]) -> str:
+    """Remove zero-width, bidirectional control, Unicode tag smuggling, and stray control characters."""
+    if not text:
+        return ""
+    return _INVISIBLE_TEXT_RE.sub("", str(text))
+
+
+def sanitize_untrusted_html(raw_html: Optional[str]) -> str:
+    """Strip scripts, styles, HTML comments, hidden DOM nodes, and invisible Unicode text from HTML."""
+    if not raw_html:
+        return ""
+    parser = _UntrustedHTMLSanitizer()
+    try:
+        parser.feed(str(raw_html))
+        parser.close()
+        return parser.get_text()
+    except Exception:
+        # Regex defensive fallback if HTML is severely malformed
+        no_blocks = re.sub(
+            r"<(script|style|noscript|template|iframe|svg)[^>]*>[\s\S]*?</\1>",
+            " ",
+            str(raw_html),
+            flags=re.IGNORECASE,
+        )
+        no_comments = re.sub(r"<!--[\s\S]*?-->", " ", no_blocks)
+        plain = re.sub(r"<[^>]+>", " ", no_comments)
+        return re.sub(r"\s+", " ", strip_invisible_text(plain)).strip()
+
+
+def normalize_domain_allowlist(domains: Optional[List[str]]) -> List[str]:
+    """Normalize configured domain allowlist entries (handling URLs, wildcards, ports, and IPv6 literals)."""
+    from urllib.parse import urlparse
+
+    normalized: List[str] = []
+    for raw in domains or []:
+        item = str(raw or "").strip().lower()
+        if not item:
+            continue
+        if "://" in item:
+            host = (urlparse(item).hostname or "").lower()
+        else:
+            host = (urlparse(f"//{item}").hostname or "").lower()
+            if not host:
+                host = item.split("/", 1)[0].split(":", 1)[0]
+        if host.startswith("*."):
+            host = host[2:]
+        host = host.lstrip(".").rstrip(".")
+        if host:
+            normalized.append(host)
+    return normalized
+
+
+def validate_http_url(
+    raw_url: str,
+    *,
+    allowed_domains: Optional[List[str]] = None,
+    allow_blank: bool = False,
+) -> Tuple[bool, str, str]:
+    """Validates HTTP(S) URLs against control characters, scheme restrictions, and domain allowlists."""
+    from urllib.parse import urlparse
+
+    raw_str = str(raw_url or "")
+    if _URL_CTRL_RE.search(raw_str):
+        return False, "", "Navigation blocked: control characters are not allowed in URLs."
+    clean = raw_str.strip()
+    if not clean:
+        return False, "", "Navigation blocked: empty URL is not allowed."
+    if allow_blank and clean == "about:blank":
+        return True, clean, ""
+
+    if "://" in clean:
+        target_url = clean
+    elif re.match(r"^(javascript|data|vbscript|file|about|blob|chrome):", clean, re.IGNORECASE):
+        target_url = clean
+    else:
+        target_url = f"https://{clean}"
+
+    try:
+        parsed = urlparse(target_url)
+    except ValueError:
+        return False, target_url, "Navigation blocked: malformed URL."
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return (
+            False,
+            target_url,
+            f"Navigation blocked: scheme '{scheme or 'unknown'}' is not allowed (only http/https).",
+        )
+
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not hostname:
+        return False, target_url, f"Navigation blocked: invalid URL host in '{target_url}'."
+
+    if parsed.username is not None or parsed.password is not None:
+        return False, target_url, "Navigation blocked: URL credentials are not allowed."
+    try:
+        parsed.port
+    except ValueError:
+        return False, target_url, "Navigation blocked: URL contains an invalid port."
+
+    if allowed_domains:
+        matched = any(
+            hostname == dom or hostname.endswith(f".{dom}")
+            for dom in allowed_domains
+        )
+        if not matched:
+            return (
+                False,
+                target_url,
+                f"Navigation blocked: domain '{hostname}' is not in browser.allowed_domains.",
+            )
+
+    return True, target_url, ""
+
+
+Guardrails.strip_invisible_text = staticmethod(strip_invisible_text)  # type: ignore[attr-defined]
+Guardrails.sanitize_untrusted_html = staticmethod(sanitize_untrusted_html)  # type: ignore[attr-defined]
 
 
 # Module-level default guardrails instance

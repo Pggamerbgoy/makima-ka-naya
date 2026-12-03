@@ -8,6 +8,7 @@ app:
   env: "development"
   data_dir: "~/.makima"
   log_level: "INFO"
+  timezone: "local"
 
 # ------------------------------------------------------------------------------
 # 1. Model Providers & Zero-Cost Pareto Routing
@@ -199,14 +200,6 @@ providers:
       latency_tier: "fast"
       context_limit: 131072
 
-    alibaba_qwen_plus_36:
-      adapter: "openai"
-      base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
-      model: "qwen3.6-plus-2026-04-02"
-      api_key_env: "DASHSCOPE_API_KEY"
-      latency_tier: "fast"
-      context_limit: 131072
-
     alibaba_qwen_plus:
       adapter: "openai"
       base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
@@ -229,6 +222,14 @@ providers:
       latency_tier: "fast"
       context_limit: 1000000
       allowed_tasks: ["voice"]
+
+    nvidia_nim:
+      adapter: "openai"
+      base_url: "https://integrate.api.nvidia.com/v1"
+      model: "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      api_key_env: "NVIDIA_API_KEY"
+      latency_tier: "standard"
+      context_limit: 131072
 
     groq:
       adapter: "openai"
@@ -287,6 +288,10 @@ memory:
   state_dir: "~/.makima/state"
   sqlite_path: "~/.makima/state/history.db"
   fts_enabled: true
+  implicit_learning: false
+  consolidation_idle_seconds: 60
+  consolidation_min_user_turns: 4
+  consolidation_sweep_minutes: 10
   vector_search:
     enabled: true
     embedding_model: "BAAI/bge-small-en-v1.5"
@@ -303,9 +308,13 @@ tools:
     enabled: true
     embedding_model: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
     minimum_similarity: 0.15
-    minimum_candidates: 20
-    # High-recall semantic shortlist; hidden-tool recovery and low-confidence
-    # fail-open retain access to features without sending every schema every turn.
+    high_confidence_candidates: 24
+    medium_confidence_candidates: 28
+    minimum_candidates: 24
+    per_intent_candidates: 6
+    llm_intent_decomposition: false
+    synthetic_index_enabled: true
+    # Balanced high-recall shortlist backed by <available_tool_directory> + discover_tools hydration.
     max_candidates: 32
 
   sandbox:
@@ -318,6 +327,8 @@ tools:
     headless: false # False allows visible browser window on user desktop
     stealth: true
     cdp_endpoint: "http://localhost:9222"
+    ignore_https_errors: false
+    allowed_domains: []
 
   concurrency:
     enabled: true

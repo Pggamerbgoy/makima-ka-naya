@@ -1,0 +1,78 @@
+/*
+ * Design tokens. Spec: UI_SPEC.md section 4.
+ * Colors are space-separated RGB channels (used as rgb(var(--c-x)) and by Tailwind with alpha).
+ * Every text/background pair below was chosen for WCAG AA (4.5:1) - re-verify with axe after changes.
+ */
+:root,
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --c-canvas: 11 11 13;
+  --c-panel: 17 17 20;
+  --c-raised: 23 23 27;
+  --c-overlay: 30 30 35;
+  --c-line: 38 38 44;
+  --c-line-strong: 52 52 60;
+
+  --c-ink: 236 236 239;
+  --c-ink-dim: 161 161 170;
+  --c-ink-faint: 126 126 136;
+
+  --c-accent: 232 197 71;
+  --c-accent-ink: 26 20 4;
+
+  --c-ok: 70 195 138;
+  --c-warn: 242 155 75;
+  --c-danger: 240 97 94;
+  --c-info: 122 162 247;
+
+  --shadow-pop: 0 8px 30px rgb(0 0 0 / 0.45), 0 0 0 1px rgb(var(--c-line-strong));
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --c-canvas: 246 244 239;
+  --c-panel: 251 250 247;
+  --c-raised: 255 255 255;
+  --c-overlay: 255 255 255;
+  --c-line: 227 223 214;
+  --c-line-strong: 207 201 188;
+
+  --c-ink: 26 25 22;
+  --c-ink-dim: 85 82 75;
+  --c-ink-faint: 107 103 95;
+
+  --c-accent: 138 95 0;
+  --c-accent-ink: 255 255 255;
+
+  --c-ok: 27 116 72;
+  --c-warn: 165 90 0;
+  --c-danger: 179 38 30;
+  --c-info: 47 95 208;
+
+  --shadow-pop: 0 8px 30px rgb(40 30 10 / 0.14), 0 0 0 1px rgb(var(--c-line-strong));
+}
+
+:root {
+  /* Typography. Self-host the fonts (see UI_SPEC.md 4.3); stacks degrade gracefully until then. */
+  --font-sans: 'Geist Variable', 'Inter Variable', 'Inter', system-ui, -apple-system, 'Segoe UI',
+    'Noto Sans Devanagari', sans-serif;
+  --font-mono: 'Geist Mono Variable', 'JetBrains Mono', ui-monospace, 'Cascadia Code', Consolas, monospace;
+
+  /* Radius */
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+
+  /* Layout */
+  --topbar-h: 44px;
+  --threads-w: 280px;
+  --inspector-w: 400px;
+  --measure: 72ch;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+}

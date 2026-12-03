@@ -1,0 +1,19 @@
+/*
+ * Self-hosted fonts. Spec: UI_SPEC.md 4.3.
+ * When font files are added, replace the local() fallbacks with url() pointing to woff2 files.
+ * font-display: swap prevents invisible text during load.
+ * Subset: Latin + Devanagari.
+ */
+@font-face {
+  font-family: 'Geist Variable';
+  src: local('Geist Variable'), local('Inter Variable'), local('Inter');
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0900-097F;
+}
+
+@font-face {
+  font-family: 'Geist Mono Variable';
+  src: local('Geist Mono Variable'), local('JetBrains Mono'), local('Cascadia Code'), local('Consolas');
+  font-display: swap;
+  unicode-range: U+0000-00FF;
+}

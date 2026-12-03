@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
     name="create_word_document",
     description="Creates a rich Word document (.docx) with structured sections, headings, formatted paragraphs, bullet lists, and styled tables.",
     tags=["documents", "word", "office"],
+    purpose="Author structured .docx Word documents with headings, lists, and tables.",
+    capabilities=["Programmatic Word (.docx) creation inside the workspace"],
+    use_when=["Writing formatted Word documents, specifications, or memos to .docx"],
 )
 def create_word_document(
     file_path: str,
@@ -150,6 +153,9 @@ def create_word_document(
     name="read_word_document",
     description="Reads a Word document (.docx) into structured paragraphs, tables, and a unified Markdown representation.",
     tags=["documents", "word", "office"],
+    purpose="Extract structured paragraphs, tables, and Markdown from .docx files.",
+    capabilities=["Word (.docx) text and table ingestion"],
+    use_when=["Inspecting or converting contents of a .docx document"],
 )
 def read_word_document(file_path: str) -> Dict[str, Any]:
     """

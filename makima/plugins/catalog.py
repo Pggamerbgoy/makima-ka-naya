@@ -2,7 +2,26 @@
 
 from __future__ import annotations
 
+import copy
+import json
+import os
+import re
+from pathlib import Path
 from typing import Any, Dict, List
+
+import httpx
+
+
+def _default_sqlite_db_path() -> str:
+    """Resolve the default Makima SQLite DB path dynamically from settings/env."""
+    state_dir = os.getenv("MAKIMA_STATE_DIR", "").strip()
+    if state_dir:
+        return str(Path(state_dir).expanduser() / "history.db")
+    try:
+        from makima.config import get_settings
+        return str(get_settings().sqlite_db_path)
+    except Exception:
+        return str(Path.home() / ".makima" / "state" / "history.db")
 
 MARKETPLACE_CATALOG: List[Dict[str, Any]] = [
     {
@@ -136,7 +155,7 @@ MARKETPLACE_CATALOG: List[Dict[str, Any]] = [
         "author": "Model Context Protocol",
         "homepage": "https://github.com/modelcontextprotocol/servers",
         "command": "uvx",
-        "args": ["mcp-server-sqlite", "--db-path", "data/makima.db"],
+        "args": ["mcp-server-sqlite", "--db-path", _default_sqlite_db_path()],
         "auth_type": "none"
     },
     {
@@ -156,17 +175,16 @@ MARKETPLACE_CATALOG: List[Dict[str, Any]] = [
 
 
 def get_marketplace_catalog() -> List[Dict[str, Any]]:
-    return list(MARKETPLACE_CATALOG)
+    catalog = copy.deepcopy(MARKETPLACE_CATALOG)
+    db_path = _default_sqlite_db_path()
+    for item in catalog:
+        if item.get("id") == "sqlite_mcp" and isinstance(item.get("args"), list):
+            item["args"] = ["mcp-server-sqlite", "--db-path", db_path]
+    return catalog
 
 
 async def fetch_external_catalog(url_or_path: str, timeout_s: float = 12.0) -> List[Dict[str, Any]]:
     """Fetches and normalizes a plugin marketplace catalog from an external URL or custom registry feed."""
-    import json
-    import os
-    import re
-    from pathlib import Path
-    import httpx
-
     target = url_or_path.strip()
     data = None
 

@@ -10,7 +10,6 @@ import asyncio
 import json
 from collections import Counter
 import logging
-import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -61,16 +60,35 @@ class EpisodicMemory:
 
         self.fts_enabled: bool = fts_enabled
         self._db: Optional[aiosqlite.Connection] = None
-        self._lock = asyncio.Lock()
+        self._db_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._lock: Optional[asyncio.Lock] = None
+        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        """Lazily returns an asyncio.Lock bound to the currently running event loop."""
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            if self._lock_loop is not None and not self._lock_loop.is_closed():
+                raise RuntimeError("EpisodicMemory cannot be shared by active event loops")
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
 
     async def connect(self) -> aiosqlite.Connection:
         """
         Opens the SQLite database connection, enables WAL mode, and verifies table schemas.
         Thread/async safe.
         """
-        async with self._lock:
-            if self._db is not None:
+        curr_loop = asyncio.get_running_loop()
+        async with self._get_lock():
+            if self._db is not None and self._db_loop is curr_loop:
                 return self._db
+            if self._db is not None and self._db_loop is not None and self._db_loop is not curr_loop:
+                if not self._db_loop.is_closed():
+                    raise RuntimeError("EpisodicMemory connection belongs to another active event loop")
+                await self._db.close()
+                self._db = None
+                self._db_loop = None
 
             if isinstance(self.db_path, Path):
                 self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -88,6 +106,7 @@ class EpisodicMemory:
             await self._create_tables(conn)
 
             self._db = conn
+            self._db_loop = curr_loop
             logger.info(f"EpisodicMemory connected to {self.db_path} (WAL enabled)")
             return self._db
 
@@ -137,7 +156,8 @@ class EpisodicMemory:
 
     async def _get_conn(self) -> aiosqlite.Connection:
         """Internal helper returning an active connection."""
-        if self._db is None:
+        curr_loop = asyncio.get_running_loop()
+        if self._db is None or self._db_loop is not curr_loop:
             return await self.connect()
         return self._db
 
@@ -208,7 +228,7 @@ class EpisodicMemory:
             else:
                 metadata_str = str(metadata)
 
-        async with self._lock:
+        async with self._get_lock():
             # Auto-compute turn_index if not supplied
             if turn_index is None:
                 cursor = await conn.execute(
@@ -274,6 +294,7 @@ class EpisodicMemory:
         limit: int = 100,
         role: Optional[str] = None,
         order: str = "asc",
+        after_turn_index: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
         Retrieves the most recent conversation turns for a given session.
@@ -301,7 +322,11 @@ class EpisodicMemory:
             query += " AND role = ?"
             params.append(role)
 
-        query += " ORDER BY turn_index DESC LIMIT ?;"
+        if after_turn_index is not None:
+            query += " AND turn_index > ?"
+            params.append(int(after_turn_index))
+
+        query += " ORDER BY turn_index ASC LIMIT ?;" if after_turn_index is not None else " ORDER BY turn_index DESC LIMIT ?;"
         params.append(limit)
 
         cursor = await conn.execute(query, params)
@@ -337,10 +362,23 @@ class EpisodicMemory:
                 }
             )
 
-        if order == "asc":
+        if after_turn_index is None and order == "asc":
+            turns.reverse()
+        elif after_turn_index is not None and order == "desc":
             turns.reverse()
 
         return turns
+
+    async def count_turns_after(self, session_id: str, turn_index: int, role: Optional[str] = None) -> int:
+        """Counts turns after a consolidation cursor, optionally restricted by role."""
+        conn = await self._get_conn()
+        sql = "SELECT COUNT(*) FROM conversation_turns WHERE session_id = ? AND turn_index > ?"
+        params: List[Any] = [session_id, int(turn_index)]
+        if role is not None:
+            sql += " AND role = ?"
+            params.append(role)
+        row = await (await conn.execute(sql, params)).fetchone()
+        return int(row[0]) if row else 0
 
     @staticmethod
     def _parse_tool_call(c: Any) -> Optional[Any]:
@@ -363,6 +401,7 @@ class EpisodicMemory:
                 id=str(c.get("id", "")),
                 name=str(fn.get("name", "")),
                 arguments=args if isinstance(args, dict) else {"value": args},
+                thought_signature=c.get("thought_signature"),
             )
         try:
             return ToolCall(**c)
@@ -371,6 +410,7 @@ class EpisodicMemory:
                 id=str(c.get("id", "")),
                 name=str(c.get("name", "")),
                 arguments=c.get("arguments", {}) if isinstance(c.get("arguments"), dict) else {},
+                thought_signature=c.get("thought_signature"),
             )
 
     async def get_messages_by_token_budget(
@@ -415,6 +455,8 @@ class EpisodicMemory:
                 count += len(str(msg.role)) // 4 + 1
             if getattr(msg, "content", None):
                 count += len(str(msg.content)) // 4 + 1
+            if getattr(msg, "reasoning_content", None):
+                count += len(str(msg.reasoning_content)) // 4 + 1
             if getattr(msg, "tool_calls", None):
                 for tc in msg.tool_calls:
                     count += 8 + len(str(getattr(tc, "name", ""))) // 4 + 1
@@ -453,6 +495,8 @@ class EpisodicMemory:
                 tool_calls=parsed_calls,
                 tool_call_id=meta.get("tool_call_id"),
                 name=meta.get("name"),
+                reasoning_content=meta.get("reasoning_content"),
+                thought_parts=meta.get("thought_parts"),
             )
 
         def _has_complete_tool_pairs(block: List[Any]) -> bool:
@@ -590,6 +634,8 @@ class EpisodicMemory:
                     tool_calls=parsed_calls,
                     tool_call_id=meta_dict.get("tool_call_id"),
                     name=meta_dict.get("name"),
+                    reasoning_content=meta_dict.get("reasoning_content"),
+                    thought_parts=meta_dict.get("thought_parts"),
                 )
             )
         return messages
@@ -615,13 +661,17 @@ class EpisodicMemory:
         conn = await self._get_conn()
 
         fts_reserved = {"and", "or", "not", "near"}
-        tokens = [t for t in re.findall(r"\w+", query) if t.lower() not in fts_reserved]
+        tokens = [
+            "".join(ch for ch in part if ch.isalnum() or ch == "_")
+            for part in query.split()
+        ]
+        tokens = [t for t in tokens if len(t) > 1 and t.lower() not in fts_reserved]
         if not tokens:
             return []
 
         # If FTS is enabled, execute FTS5 MATCH
         if self.fts_enabled:
-            fts_query = " AND ".join(f'"{t}"*' for t in tokens[:12])
+            fts_query = " OR ".join(f'"{t}"*' for t in tokens[:12])
             sql = """
                 SELECT c.id, c.session_id, c.turn_index, c.role, c.content, c.tool_calls, c.timestamp, c.metadata, fts.rank
                 FROM turns_fts fts
@@ -665,13 +715,12 @@ class EpisodicMemory:
                 logger.warning(f"FTS search error: {e}. Executing fallback LIKE search.")
 
         # Fallback LIKE search
-        like_pattern = f"%{'%'.join(tokens)}%"
-        sql = """
-            SELECT id, session_id, turn_index, role, content, tool_calls, timestamp, metadata, 0.0 as rank
-            FROM conversation_turns
-            WHERE content LIKE ?
-        """
-        params = [like_pattern]
+        like_parts = ["content LIKE ?" for _ in tokens[:12]]
+        sql = (
+            "SELECT id, session_id, turn_index, role, content, tool_calls, timestamp, metadata, 0.0 as rank "
+            "FROM conversation_turns WHERE (" + " OR ".join(like_parts) + ")"
+        )
+        params = [f"%{token}%" for token in tokens[:12]]
         if session_id is not None:
             sql += " AND session_id = ?"
             params.append(session_id)
@@ -738,7 +787,7 @@ class EpisodicMemory:
     async def delete_session(self, session_id: str) -> int:
         """Deletes all conversation turns and FTS entries for a session."""
         conn = await self._get_conn()
-        async with self._lock:
+        async with self._get_lock():
             if self.fts_enabled:
                 try:
                     await conn.execute("DELETE FROM turns_fts WHERE session_id = ?;", (session_id,))
@@ -755,7 +804,7 @@ class EpisodicMemory:
     async def clear_all(self) -> None:
         """Clears all conversation turns and FTS indices."""
         conn = await self._get_conn()
-        async with self._lock:
+        async with self._get_lock():
             if self.fts_enabled:
                 try:
                     await conn.execute("DELETE FROM turns_fts;")
@@ -767,10 +816,11 @@ class EpisodicMemory:
 
     async def close(self) -> None:
         """Closes the database connection cleanly."""
-        async with self._lock:
+        async with self._get_lock():
             if self._db is not None:
                 await self._db.close()
                 self._db = None
+                self._db_loop = None
                 logger.debug("EpisodicMemory closed.")
 
     async def __aenter__(self) -> EpisodicMemory:

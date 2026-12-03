@@ -11,17 +11,33 @@ Features:
 from __future__ import annotations
 
 import logging
+import sys
 import threading
+import asyncio as _asyncio
+from types import ModuleType
 from typing import Any, Dict, List, Optional
 
-import win11toast
+try:
+    import win11toast
+except Exception as exc:  # optional Windows toast backend
+    # Keep a patchable module-shaped fallback so callers/tests can still
+    # exercise notification policy when the native WinRT backend is absent or
+    # incompatible with the installed Python/WinRT ABI.
+    win11toast = ModuleType("win11toast")  # type: ignore[assignment]
+    win11toast.toast = lambda *args, **kwargs: None  # type: ignore[attr-defined]
+    win11toast.speak = None  # type: ignore[attr-defined]
+    win11toast.asyncio = _asyncio  # type: ignore[attr-defined]
+    sys.modules.setdefault("win11toast", win11toast)
+    logger_backend_error = exc
+else:
+    logger_backend_error = None
 
 from makima.tools.registry import tool
 
 logger = logging.getLogger(__name__)
 
 # Patch upstream win11toast.speak to support both callable and property content_type (Python 3.14 / WinRT compatibility)
-_upstream_speak = win11toast.speak
+_upstream_speak = win11toast.speak if win11toast is not None else None
 
 
 async def _patched_speak(text: str) -> None:
@@ -41,7 +57,8 @@ async def _patched_speak(text: str) -> None:
         logger.debug("WinRT SpeechSynthesizer dialogue playback skipped: %s", exc)
 
 
-win11toast.speak = _patched_speak
+if win11toast is not None:
+    win11toast.speak = _patched_speak
 
 
 
@@ -54,6 +71,7 @@ win11toast.speak = _patched_speak
         "For spoken alerts, pass dialogue text."
     ),
     tags=["os", "desktop", "notifications"],
+    always_loaded=True,
 )
 def show_desktop_notification(
     title: str,
@@ -79,6 +97,13 @@ def show_desktop_notification(
         return {
             "success": False,
             "error": "The 'title' parameter cannot be empty.",
+        }
+
+    if win11toast is None:
+        return {
+            "success": False,
+            "error": "Windows toast backend is unavailable.",
+            "backend_error": type(logger_backend_error).__name__ if logger_backend_error else None,
         }
 
     if not message or not message.strip():
