@@ -5,6 +5,7 @@ import { Badge } from '../../components/Badge';
 import { Button } from '../../components/Button';
 import type { Backend, ThinkingMode } from '../../protocol/types';
 import { MAX_ATTACHMENTS } from './attachments';
+import { VoiceControls } from './VoiceControls';
 
 interface ComposerToolbarProps {
   fileInputRef: RefObject<HTMLInputElement>;
@@ -114,6 +115,7 @@ export function ComposerToolbar({
       </div>
 
       <div className="flex items-center gap-2">
+        <VoiceControls variant="composer" />
         {isRunning ? (
           <Button variant="danger" size="sm" onClick={onCancel} className="h-7 px-2.5 text-xs">
             <Square size={11} className="fill-current" />

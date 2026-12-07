@@ -296,7 +296,7 @@ def test_cli_parser_tools_status_chat_repl_and_gateway() -> None:
     # tools list + tag filter
     buf_tools = io.StringIO()
     assert cli_main(["tools", "list"], console=Console(file=buf_tools, force_terminal=False)) == 0
-    assert "Makima Registered Tools" in buf_tools.getvalue() and "execute_command" in buf_tools.getvalue()
+    assert "NEURIX AI Registered Tools" in buf_tools.getvalue() and "execute_command" in buf_tools.getvalue()
 
     buf_tag = io.StringIO()
     assert cli_main(["tools", "list", "--tag", "terminal"], console=Console(file=buf_tag, force_terminal=False)) == 0
@@ -337,7 +337,7 @@ def test_cli_parser_tools_status_chat_repl_and_gateway() -> None:
     )
     repl_out = buf_repl.getvalue()
     assert not inputs and eng_repl.call_count == 1
-    assert "Makima REPL Commands" in repl_out and "Conversation history reset." in repl_out
+    assert "NEURIX AI REPL Commands" in repl_out and "Conversation history reset." in repl_out
     assert "Interactive turn response." in repl_out and "Goodbye!" in repl_out
 
     # gateway run

@@ -10,19 +10,166 @@ import asyncio
 import logging
 import os
 import re
+import secrets
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, List, Optional, Set, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import discord
 
 from makima.config import get_settings
-from makima.gateway.adapters.base import BaseAdapter, split_message
+from makima.gateway.adapters.base import (
+    ApprovalCoordinator,
+    BaseAdapter,
+    PendingApproval,
+    split_message,
+)
 
 if TYPE_CHECKING:
     from makima.core.engine import HermesAgentEngine
     from makima.gateway.security import GatewaySecurityManager
 
 logger = logging.getLogger("makima.gateway.adapters.discord")
+
+
+class _DiscordApprovalView(discord.ui.View):
+    """
+    Requester-scoped Discord UI View with [Approve] / [Deny] buttons and fail-closed timeout.
+    Must be instantiated inside a running asyncio event loop.
+    """
+
+    def __init__(
+        self,
+        *,
+        coordinator: ApprovalCoordinator,
+        chat_id: str,
+        requester_id: str,
+        pending: PendingApproval,
+        timeout: float = 120.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.coordinator = coordinator
+        self.chat_id = str(chat_id).strip()
+        self.requester_id = str(requester_id).strip()
+        self.pending = pending
+        self.message: Optional[Any] = None
+        self._finalized: bool = False
+
+    def _disable_all_children(self) -> None:
+        for item in self.children:
+            if hasattr(item, "disabled"):
+                item.disabled = True  # type: ignore[attr-defined]
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        actor_id = str(getattr(getattr(interaction, "user", None), "id", "")).strip()
+        if not actor_id or not secrets.compare_digest(
+            actor_id.encode("utf-8"),
+            self.requester_id.encode("utf-8"),
+        ):
+            try:
+                if not interaction.response.is_done():
+                    await interaction.response.send_message(
+                        "⛔ Only the original requester can approve or deny this action.",
+                        ephemeral=True,
+                    )
+            except Exception:
+                pass
+            return False
+
+        if self._finalized:
+            try:
+                if not interaction.response.is_done():
+                    await interaction.response.send_message(
+                        "⚠️ This approval request has already been resolved.",
+                        ephemeral=True,
+                    )
+            except Exception:
+                pass
+            return False
+
+        return True
+
+    async def _handle_decision(
+        self, interaction: discord.Interaction, *, approved: bool
+    ) -> None:
+        if self._finalized:
+            return
+
+        actor_id = str(getattr(getattr(interaction, "user", None), "id", "")).strip()
+        res = self.coordinator.resolve(
+            platform="discord",
+            chat_id=self.chat_id,
+            nonce=self.pending.nonce,
+            actor_id=actor_id,
+            approved=approved,
+        )
+        if res.status == "forbidden":
+            try:
+                if not interaction.response.is_done():
+                    await interaction.response.send_message(
+                        "⛔ Only the original requester can approve or deny this action.",
+                        ephemeral=True,
+                    )
+            except Exception:
+                pass
+            return
+
+        self._finalized = True
+        self._disable_all_children()
+        self.stop()
+
+        if res.status == "approved":
+            status_text = f"✅ Approved tool `{self.pending.tool_name}` ({self.pending.nonce})."
+        elif res.status == "denied":
+            status_text = f"❌ Denied tool `{self.pending.tool_name}` ({self.pending.nonce})."
+        else:
+            status_text = (
+                f"⚠️ Approval request `{self.pending.nonce}` has already expired or resolved."
+            )
+
+        try:
+            await interaction.response.edit_message(content=status_text, view=self)
+        except Exception:
+            if self.message is not None:
+                try:
+                    await self.message.edit(content=status_text, view=self)
+                except Exception:
+                    pass
+
+    @discord.ui.button(label="Approve", style=discord.ButtonStyle.success)
+    async def approve_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        del button
+        await self._handle_decision(interaction, approved=True)
+
+    @discord.ui.button(label="Deny", style=discord.ButtonStyle.danger)
+    async def deny_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        del button
+        await self._handle_decision(interaction, approved=False)
+
+    async def on_timeout(self) -> None:
+        if self._finalized:
+            return
+        self._finalized = True
+        self._disable_all_children()
+        self.coordinator.resolve(
+            platform="discord",
+            chat_id=self.chat_id,
+            nonce=self.pending.nonce,
+            actor_id=self.requester_id,
+            approved=False,
+        )
+        self.stop()
+        if self.message is not None:
+            try:
+                await self.message.edit(
+                    content=f"⏱️ Timed out (denied) — tool `{self.pending.tool_name}` ({self.pending.nonce}).",
+                    view=self,
+                )
+            except Exception:
+                pass
 
 
 class DiscordAdapter(BaseAdapter):
@@ -45,7 +192,6 @@ class DiscordAdapter(BaseAdapter):
         self._intents = intents or self._default_intents()
         self._client: Optional[discord.Client] = None
         self._bot_task: Optional[asyncio.Task] = None
-        self._background_tasks: Set[asyncio.Task] = set()
 
     @property
     def name(self) -> str:
@@ -134,8 +280,8 @@ class DiscordAdapter(BaseAdapter):
         if not self.security_manager.is_user_authorized("discord", user_id):
             await message.reply(
                 "🔒 **Authorization Required**\n\n"
-                "This Makima instance is private. To connect your account:\n"
-                "1. Ask the host to generate a pairing code from the Makima console.\n"
+                "This NEURIX AI instance is private. To connect your account:\n"
+                "1. Ask the host to generate a pairing code from the NEURIX AI console.\n"
                 "2. Reply with: `!pair <CODE>` (e.g. `!pair MK-9421`)\n\n"
                 f"Your Discord ID: `{user_id}`"
             )
@@ -164,15 +310,85 @@ class DiscordAdapter(BaseAdapter):
             logger.debug(f"Failed to ingest Discord message into InboxManager: {exc}")
 
         if not clean_text:
-            await message.reply("Hello! How can Makima assist you today?")
+            await message.reply("Hello! How can NEURIX AI assist you today?")
             return
 
-        # 5. Process through HermesAgentEngine with typing indicator
+        # 5. Process through HermesAgentEngine with typing indicator and HITL approval View
+        chat_id = str(getattr(message.channel, "id", user_id))
+        view_holder: Dict[str, Optional[_DiscordApprovalView]] = {"view": None}
+
+        async def _send_approval_prompt(
+            pending: PendingApproval,
+            tool_args: Dict[str, Any],
+            risk_info: Dict[str, Any],
+        ) -> None:
+            view = _DiscordApprovalView(
+                coordinator=self._approval_coordinator,
+                chat_id=chat_id,
+                requester_id=user_id,
+                pending=pending,
+                timeout=self.approval_timeout_seconds,
+            )
+            view_holder["view"] = view
+
+            preview = self.format_approval_preview(
+                pending.tool_name, tool_args, risk_info, max_chars=600
+            )
+            risk_level = str(
+                (risk_info or {}).get("risk_level") or (risk_info or {}).get("level") or "high"
+            ).upper()
+            reason = str((risk_info or {}).get("reason") or "Interactive approval required.")
+            prompt_text = (
+                f"🔐 **Approval Required ({pending.nonce})**\n"
+                f"Tool: `{pending.tool_name}`\n"
+                f"Risk: {risk_level} — {reason}\n"
+                f"Args: `{preview}`\n"
+                f"(Expires in {int(round(self.approval_timeout_seconds))}s)"
+            )
+            if len(prompt_text) > self.MAX_MESSAGE_LENGTH:
+                prompt_text = prompt_text[: self.MAX_MESSAGE_LENGTH - 3] + "..."
+
+            sent = await message.channel.send(prompt_text, view=view)
+            view.message = sent
+
+        async def _on_approval_resolve(
+            pending: PendingApproval, approved: Optional[bool]
+        ) -> None:
+            view = view_holder.get("view")
+            if view is None:
+                return
+            view.stop()
+            if view._finalized:
+                return
+            view._finalized = True
+            view._disable_all_children()
+
+            if approved is True:
+                status_text = f"✅ Approved tool `{pending.tool_name}` ({pending.nonce})."
+            elif approved is False:
+                status_text = f"⏱️ Timed out / denied — tool `{pending.tool_name}` ({pending.nonce})."
+            else:
+                status_text = f"🚫 Cancelled — tool `{pending.tool_name}` ({pending.nonce})."
+
+            if view.message is not None:
+                try:
+                    await view.message.edit(content=status_text, view=view)
+                except Exception as exc:
+                    logger.debug("Discord approval cleanup edit skipped: %s", exc)
+
+        approval_handler = self.build_approval_handler(
+            chat_id=chat_id,
+            requester_id=user_id,
+            send_prompt=_send_approval_prompt,
+            on_resolve=_on_approval_resolve,
+        )
+
         async with message.channel.typing():
             response_text = await self.process_user_query(
                 user_id=user_id,
                 query=clean_text,
                 user_display_name=message.author.display_name,
+                approval_handler=approval_handler,
             )
 
         # 6. Send Response Chunks ( Adhere to Discord 2000 char limit )
@@ -289,9 +505,10 @@ class DiscordAdapter(BaseAdapter):
             self.build_client()
 
         logger.info("Starting Discord adapter...")
-        self._bot_task = asyncio.create_task(self._client.start(self._token))
-        self._background_tasks.add(self._bot_task)
-        self._bot_task.add_done_callback(self._background_tasks.discard)
+        self._bot_task = self.track_background_task(
+            self._client.start(self._token),
+            name="discord_bot",
+        )
 
         # Wait briefly for connection or ready event
         try:
@@ -302,7 +519,9 @@ class DiscordAdapter(BaseAdapter):
             logger.warning("Discord client start timed out waiting for ready state.")
 
     async def stop(self) -> None:
-        """Gracefully closes Discord client and background tasks."""
+        """Gracefully cancels pending approvals, closes Discord client, and drains background tasks."""
+        self._approval_coordinator.cancel_all(platform="discord")
+
         if self._client and not self._client.is_closed():
             logger.info("Closing Discord adapter client...")
             await self._client.close()
@@ -314,6 +533,7 @@ class DiscordAdapter(BaseAdapter):
             except asyncio.CancelledError:
                 pass
 
+        await self.drain_background_tasks()
         self._is_connected = False
         logger.info("Discord adapter stopped.")
 

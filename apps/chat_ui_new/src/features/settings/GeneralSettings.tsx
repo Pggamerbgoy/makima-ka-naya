@@ -74,7 +74,7 @@ export function GeneralSettings({ settings, onChange }: GeneralSettingsProps) {
               commitPersona();
             }
           }}
-          placeholder="e.g. Makima, knowledgeable and calm engineer"
+          placeholder="e.g. NEURIX AI, knowledgeable and calm engineer"
           hint="Custom role descriptor guiding persona style (saves on blur or Enter)."
         />
       </div>
@@ -99,7 +99,7 @@ export function GeneralSettings({ settings, onChange }: GeneralSettingsProps) {
           label="Local Session Persistence"
         />
         <p className="mt-1 text-[11px] text-ink-dim">
-          Preserve session cache and unsent message drafts locally in your browser.
+          Persist conversation history on the server and keep unsent message drafts locally in your browser. Disable for ephemeral sessions.
         </p>
       </div>
     </div>

@@ -15,7 +15,7 @@ describe('Composer', () => {
     vi.mocked(api.status).mockResolvedValue({ providers: { backends: {} } } as never);
     const onSend = vi.fn().mockResolvedValue(false);
     render(<Composer sessionId="session-1" onSend={onSend} />);
-    const input = screen.getByRole('textbox', { name: 'Message Makima' });
+    const input = screen.getByRole('textbox', { name: 'Message NEURIX AI' });
     fireEvent.change(input, { target: { value: 'Please keep this draft' } });
     fireEvent.click(screen.getByRole('button', { name: 'Send' }));
 

@@ -3,7 +3,7 @@
 # ==============================================================================
 
 app:
-  name: "Makima"
+  name: "NEURIX AI"
   version: "2.0.0"
   env: "development"
   data_dir: "~/.makima"
@@ -228,7 +228,7 @@ providers:
       base_url: "https://integrate.api.nvidia.com/v1"
       model: "nvidia/nemotron-3.5-super-vl-120b-a12b"
       api_key_env: "NVIDIA_API_KEY"
-      latency_tier: "standard"
+      latency_tier: "fast"
       context_limit: 131072
 
     groq:
@@ -290,15 +290,15 @@ memory:
   fts_enabled: true
   implicit_learning: false
   consolidation_idle_seconds: 60
-  consolidation_min_user_turns: 4
+  consolidation_min_user_turns: 1
   consolidation_sweep_minutes: 10
   vector_search:
     enabled: true
-    embedding_model: "BAAI/bge-small-en-v1.5"
+    embedding_model: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
 skills:
   directory: "~/.makima/skills"
-  auto_synthesize: true
+  auto_synthesize: false
 
 # ------------------------------------------------------------------------------
 # 4. OS & Tool Sandbox

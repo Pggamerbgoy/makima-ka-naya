@@ -12,7 +12,7 @@ plus offline contract assertions from tests/live/verify_gemini_kv_cache_e2e.py.
 from __future__ import annotations
 
 import asyncio
-from typing import AsyncIterator, Dict, List
+from typing import Any, AsyncIterator, Dict, List
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -668,3 +668,83 @@ async def test_router_skips_gemini_midrun_when_history_has_unsigned_tool_calls()
     resp_solo = await router.execute_with_fallback(task="fast_chat", messages=history)
     assert resp_solo.content == "ok:gemini"
     assert attempted == ["gemini"]
+
+
+@pytest.mark.asyncio
+async def test_fast_thinking_controls_permanent_breaker_fast_trip_and_extra_ranking(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Provider-specific thinking suppression for NIM, OpenRouter, and Groq reasoners
+    nim = OpenAICompatibleProvider(
+        BackendConfig(
+            adapter="openai",
+            model="nvidia/nemotron-3.5-super-vl-120b-a12b",
+            base_url="https://integrate.api.nvidia.com/v1",
+            api_key_env="NVIDIA_API_KEY",
+            latency_tier="fast",
+        )
+    )
+    nim_off: Dict[str, Any] = {}
+    nim._apply_thinking_kwargs(nim_off, {"enable_thinking": False})
+    assert nim_off.get("extra_body", {}).get("chat_template_kwargs") == {"enable_thinking": False}
+
+    or_nem = OpenAICompatibleProvider(
+        BackendConfig(
+            adapter="openai",
+            model="nvidia/nemotron-3.5-lightning:free",
+            base_url="https://openrouter.ai/api/v1",
+            api_key_env="OPENROUTER_API_KEY",
+        )
+    )
+    or_off: Dict[str, Any] = {}
+    or_nem._apply_thinking_kwargs(or_off, {"enable_thinking": False})
+    assert or_off.get("extra_body", {}).get("reasoning") == {"effort": "none"}
+    assert "reasoning_effort" not in or_off.get("extra_body", {})
+
+    groq_oss = OpenAICompatibleProvider(
+        BackendConfig(
+            adapter="openai",
+            model="openai/gpt-oss-120b",
+            base_url="https://api.groq.com/openai/v1",
+            api_key_env="GROQ_API_KEY",
+        )
+    )
+    groq_off: Dict[str, Any] = {}
+    groq_oss._apply_thinking_kwargs(groq_off, {"enable_thinking": False})
+    assert groq_off.get("extra_body", {}).get("reasoning_effort") == "low"
+
+    # 2. Permanent 404/exhausted-quota errors trip CircuitBreaker on 1st failure with extended cooldown
+    cb = CircuitBreaker(name="dead_model", max_failures=3, cooldown_seconds=30.0, jitter=False)
+    await cb.record_failure(RuntimeError("Error code: 404 - {'code': 'model_not_found', 'message': 'Model not exist.'}"))
+    assert cb.state == CircuitState.OPEN and cb.is_available is False
+    assert cb.get_retry_after() >= 290.0
+
+    # 3. Extra available backends outside active cascade prefer latency_tier='fast' before 'standard'
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "mock_dash")
+    monkeypatch.setenv("NVIDIA_API_KEY", "mock_nim")
+
+    router = ParetoRouter(strict_local_availability=True)
+    router._initialized = True
+    router._ollama_probed_models = []
+    router._providers = {
+        k: v
+        for k, v in router._providers.items()
+        if k in ("gemini", "groq", "openrouter_free", "ollama", "alibaba_qwen_max", "nvidia_nim")
+    }
+    attempted: List[str] = []
+
+    async def _fail_alibaba(*_args: Any, **_kwargs: Any) -> ProviderResponse:
+        attempted.append("alibaba_standard")
+        raise RuntimeError("standard exhausted")
+
+    async def _ok_nim(*_args: Any, **_kwargs: Any) -> ProviderResponse:
+        attempted.append("nvidia_nim")
+        return ProviderResponse(content="fast nim ok", model="nvidia/nemotron-3.5-super-vl-120b-a12b")
+
+    router._providers["alibaba_qwen_max"].generate = _fail_alibaba  # type: ignore[method-assign]
+    router._providers["nvidia_nim"].generate = _ok_nim  # type: ignore[method-assign]
+    resp = await router.execute_with_fallback(task="fast_chat", messages=[Message(role="user", content="hi")])
+    assert resp.content == "fast nim ok"
+    assert attempted == ["nvidia_nim"]

@@ -90,7 +90,8 @@ def register_runtime_memory_tools(
 
     registry.register(
         search_memory, name="search_memory", tags=["memory", "search", "read"],
-        parallel_safe=True, read_only=True, purpose="Search durable and episodic memory on demand.",
+        parallel_safe=True, read_only=True, always_loaded=True,
+        purpose="Search durable and episodic memory on demand.",
         use_when=["A relevant detail may exist in prior conversations or saved facts."],
         side_effect="Read-only memory search.",
     )

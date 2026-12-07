@@ -115,7 +115,7 @@ export function AdvancedSettings({ settings, onChange, onReset }: AdvancedSettin
                 commitWsUrl();
               }
             }}
-            placeholder="ws://127.0.0.1:8000/ws"
+            placeholder="ws://127.0.0.1:8080/ws"
             className="h-8 flex-1 rounded-md border border-line bg-raised px-2.5 font-mono text-xs text-ink placeholder:text-ink-dim focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
           />
           <Button

@@ -200,13 +200,34 @@ class OpenAICompatibleProvider(BaseProvider):
         base_lower = (self.config.base_url or "").lower()
         existing_extra = call_kwargs.get("extra_body")
         extra_body: Dict[str, Any] = dict(existing_extra) if isinstance(existing_extra, dict) else {}
-        if "dashscope" in base_lower:
+        if any(host in base_lower for host in ("dashscope", "aliyuncs.com")):
             extra_body["enable_thinking"] = bool(enable_thinking)
-        elif ("groq" in base_lower or "openrouter" in base_lower) and self._is_reasoning_effort_model(self.config.model):
-            if enable_thinking:
-                extra_body["reasoning_effort"] = "medium"
+        elif any(host in base_lower for host in ("nvidia.com", "integrate.api.nvidia")):
+            raw_ctk = extra_body.get("chat_template_kwargs")
+            ctk = dict(raw_ctk) if isinstance(raw_ctk, dict) else {}
+            ctk["enable_thinking"] = bool(enable_thinking)
+            extra_body["chat_template_kwargs"] = ctk
+        elif self._is_reasoning_effort_model(self.config.model):
+            self._apply_reasoning_effort_thinking(extra_body, base_lower, bool(enable_thinking))
         if extra_body:
             call_kwargs["extra_body"] = extra_body
+
+    @staticmethod
+    def _apply_reasoning_effort_thinking(
+        extra_body: Dict[str, Any],
+        base_lower: str,
+        enable_thinking: bool,
+    ) -> None:
+        """Apply OpenRouter/Groq reasoning effort toggles without mixing conflicting fields."""
+        if "openrouter" in base_lower:
+            if enable_thinking:
+                extra_body.pop("reasoning", None)
+                extra_body["reasoning_effort"] = "medium"
+            else:
+                extra_body.pop("reasoning_effort", None)
+                extra_body["reasoning"] = {"effort": "none"}
+        elif "groq" in base_lower:
+            extra_body["reasoning_effort"] = "medium" if enable_thinking else "low"
 
     async def generate(
         self,
@@ -235,10 +256,10 @@ class OpenAICompatibleProvider(BaseProvider):
                 call_kwargs["max_tokens"] = effective_max_tokens
             if formatted_tools:
                 call_kwargs["tools"] = formatted_tools
-            if kwargs.get("tool_choice"):
-                call_kwargs["tool_choice"] = kwargs["tool_choice"]
-            elif kwargs.get("force_synthesis"):
-                call_kwargs["tool_choice"] = "none"
+                if kwargs.get("tool_choice"):
+                    call_kwargs["tool_choice"] = kwargs["tool_choice"]
+                elif kwargs.get("force_synthesis"):
+                    call_kwargs["tool_choice"] = "none"
 
             self._apply_thinking_kwargs(call_kwargs, kwargs)
 
@@ -275,11 +296,6 @@ class OpenAICompatibleProvider(BaseProvider):
                         )
                     )
 
-            # Only fall back to reasoning text as visible content when there is no
-            # answer content AND no tool calls (so reasoning never masquerades as final answer).
-            if not content and not tool_calls and reasoning and reasoning.strip():
-                content = reasoning.strip()
-
             usage = None
             if getattr(response, "usage", None):
                 cached_tokens = self.cache_manager.extract_cached_tokens(response)
@@ -299,7 +315,7 @@ class OpenAICompatibleProvider(BaseProvider):
                 )
 
             return ProviderResponse(
-                content=content,
+                content=content if (isinstance(content, str) and content.strip()) else None,
                 tool_calls=tool_calls,
                 finish_reason=getattr(choice, "finish_reason", None) or "stop",
                 usage=usage,
@@ -339,10 +355,10 @@ class OpenAICompatibleProvider(BaseProvider):
                 call_kwargs["max_tokens"] = effective_max_tokens
             if formatted_tools:
                 call_kwargs["tools"] = formatted_tools
-            if kwargs.get("tool_choice"):
-                call_kwargs["tool_choice"] = kwargs["tool_choice"]
-            elif kwargs.get("force_synthesis"):
-                call_kwargs["tool_choice"] = "none"
+                if kwargs.get("tool_choice"):
+                    call_kwargs["tool_choice"] = kwargs["tool_choice"]
+                elif kwargs.get("force_synthesis"):
+                    call_kwargs["tool_choice"] = "none"
 
             self._apply_thinking_kwargs(call_kwargs, kwargs)
 

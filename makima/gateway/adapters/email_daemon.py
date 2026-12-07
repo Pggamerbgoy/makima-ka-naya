@@ -11,21 +11,23 @@ import asyncio
 import email
 import email.header
 import email.utils
+import hashlib
 import imaplib
 import logging
 import os
 import re
 import smtplib
 import ssl
+import uuid
 from email.message import EmailMessage
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from makima.core.guardrails import sanitize_untrusted_html, strip_invisible_text
-from makima.gateway.adapters.base import BaseAdapter
+from makima.gateway.adapters.base import BaseAdapter, PendingApproval
 
 if TYPE_CHECKING:
     from makima.core.engine import HermesAgentEngine
@@ -35,6 +37,42 @@ logger = logging.getLogger("makima.gateway.adapters.email")
 
 
 PAIRING_CODE_REGEX = re.compile(r"\b(MK-[A-Z0-9]{4})\b", re.IGNORECASE)
+_SUBJECT_APPROVAL_REGEX = re.compile(
+    r"^\s*(?:(?:re|fw|fwd)\s*:\s*)*(ALLOW|DENY)\s+([A-Z0-9]{4,16})\s*$",
+    re.IGNORECASE,
+)
+_BODY_APPROVAL_REGEX = re.compile(
+    r"^\s*(ALLOW|DENY)\s+([A-Z0-9]{4,16})\s*$",
+    re.IGNORECASE,
+)
+_QUOTE_STOP_PATTERNS = (
+    re.compile(r"^On\s+.+?\s+wrote:\s*$", re.IGNORECASE),
+    re.compile(r"^-{2,}\s*Original Message\s*-{2,}$", re.IGNORECASE),
+    re.compile(r"^_{5,}\s*$"),
+    re.compile(r"^From:\s+", re.IGNORECASE),
+)
+
+
+def _extract_email_approval_command(subject: str, body: str) -> Optional[Tuple[bool, str]]:
+    """
+    Extracts an ALLOW/DENY approval command from subject or unquoted top body lines.
+    Stops scanning before quoted reply blocks (e.g. 'On ... wrote:', '--- Original Message ---', '>').
+    """
+    subj_match = _SUBJECT_APPROVAL_REGEX.match(subject or "")
+    if subj_match:
+        return subj_match.group(1).upper() == "ALLOW", subj_match.group(2).upper()
+
+    for line in (body or "").splitlines():
+        stripped = line.strip()
+        if any(pat.match(stripped) for pat in _QUOTE_STOP_PATTERNS):
+            break
+        if not stripped or stripped.startswith(">"):
+            continue
+        body_match = _BODY_APPROVAL_REGEX.match(stripped)
+        if body_match:
+            return body_match.group(1).upper() == "ALLOW", body_match.group(2).upper()
+
+    return None
 
 
 def _decode_email_header(value: Any) -> str:
@@ -178,7 +216,8 @@ class EmailAdapter(BaseAdapter):
         self._smtp_factory = smtp_factory
 
         self._poll_task: Optional[asyncio.Task] = None
-        self._background_tasks: Set[asyncio.Task] = set()
+        self._imap_lock: asyncio.Lock = asyncio.Lock()
+        self._inflight_email_keys: Set[str] = set()
         self._stopping = False
 
     @property
@@ -193,13 +232,18 @@ class EmailAdapter(BaseAdapter):
     # Inbound Email Processing
     # -----------------------------------------------------------------------
 
-    async def handle_incoming_email(self, raw_bytes: bytes) -> Dict[str, Any]:
+    async def handle_incoming_email(
+        self,
+        raw_bytes: bytes,
+        *,
+        _parsed: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """
         Parses and handles a single incoming email.
-        Enforces security checks, validates pairing codes, dispatches queries to engine,
-        and replies via SMTP with matching thread headers.
+        Enforces security checks, validates pairing codes, intercepts HITL approval commands,
+        dispatches queries to engine, and replies via SMTP with matching thread headers.
         """
-        parsed = parse_email_message(raw_bytes)
+        parsed = _parsed if _parsed is not None else parse_email_message(raw_bytes)
         sender_email = parsed["from_email"]
         subject = parsed["subject"]
         message_id = parsed["message_id"]
@@ -236,7 +280,7 @@ class EmailAdapter(BaseAdapter):
                 reply_text = (
                     "✅ **Pairing Successful!**\n\n"
                     f"Your email address ({sender_email}) has been permanently authorized.\n"
-                    "You can now send requests and instructions directly to Makima by replying to this email."
+                    "You can now send requests and instructions directly to NEURIX AI by replying to this email."
                 )
                 await self.send_message(
                     recipient_id=sender_email,
@@ -249,7 +293,7 @@ class EmailAdapter(BaseAdapter):
                 fail_text = (
                     "❌ **Pairing Failed**\n\n"
                     f"The pairing code '{submitted_code}' is invalid, already consumed, or expired.\n"
-                    "Please request a fresh code on the Makima host console."
+                    "Please request a fresh code on the NEURIX AI host console."
                 )
                 await self.send_message(
                     recipient_id=sender_email,
@@ -263,9 +307,9 @@ class EmailAdapter(BaseAdapter):
         if not self.security_manager.is_allowed(sender_email):
             unauth_text = (
                 "🔒 **Authorization Required**\n\n"
-                "This Makima assistant instance is private.\n"
+                "This NEURIX AI assistant instance is private.\n"
                 "To authorize your email address:\n"
-                "1. Ask the host to generate a pairing code on the Makima console.\n"
+                "1. Ask the host to generate a pairing code on the NEURIX AI console.\n"
                 "2. Reply to this email with your code (e.g. Subject: MK-4921).\n\n"
                 f"Your address: {sender_email}"
             )
@@ -277,12 +321,98 @@ class EmailAdapter(BaseAdapter):
             )
             return {"status": "unauthorized", "sender": sender_email}
 
-        # 3. Authorized Query: Dispatch to HermesAgentEngine
+        # 2.5. Intercept HITL approval commands ("ALLOW <CODE>" / "DENY <CODE>") before query dispatch
+        approval_cmd = _extract_email_approval_command(subject, body)
+        if approval_cmd is not None:
+            approved, code = approval_cmd
+            res = self._approval_coordinator.resolve(
+                platform="email",
+                chat_id=sender_email,
+                nonce=code,
+                actor_id=sender_email,
+                approved=approved,
+            )
+            if res.status in ("approved", "denied"):
+                label = "✅ Approved" if res.status == "approved" else "❌ Denied"
+                await self.send_message(
+                    recipient_id=sender_email,
+                    text=f"{label} action ({code}).",
+                    subject=reply_subject,
+                    in_reply_to=message_id,
+                )
+                return {
+                    "status": "approval_resolved",
+                    "decision": res.status,
+                    "code": code,
+                    "sender": sender_email,
+                }
+            if res.status == "forbidden":
+                await self.send_message(
+                    recipient_id=sender_email,
+                    text="⛔ Only the original requester can approve or deny this action.",
+                    subject=reply_subject,
+                    in_reply_to=message_id,
+                )
+                return {
+                    "status": "approval_rejected",
+                    "reason": "requester_mismatch",
+                    "code": code,
+                    "sender": sender_email,
+                }
+            await self.send_message(
+                recipient_id=sender_email,
+                text=f"⚠️ No active approval request found for code '{code}'.",
+                subject=reply_subject,
+                in_reply_to=message_id,
+            )
+            return {
+                "status": "approval_not_found",
+                "code": code,
+                "sender": sender_email,
+            }
+
+        # 3. Authorized Query: Dispatch to HermesAgentEngine with HITL approval handler
+        async def _send_approval_prompt(
+            pending: PendingApproval,
+            tool_args: Dict[str, Any],
+            risk_info: Dict[str, Any],
+        ) -> None:
+            preview = self.format_approval_preview(
+                pending.tool_name, tool_args, risk_info, max_chars=500
+            )
+            risk_level = str(
+                (risk_info or {}).get("risk_level") or (risk_info or {}).get("level") or "high"
+            ).upper()
+            reason = str((risk_info or {}).get("reason") or "Interactive approval required.")
+            prompt_text = (
+                f"Approval Required ({pending.nonce})\n"
+                f"Tool: {pending.tool_name}\n"
+                f"Risk: {risk_level} — {reason}\n"
+                f"Args: {preview}\n\n"
+                f"Reply to this email with one of the following at the top of your reply:\n"
+                f"ALLOW {pending.nonce}\n"
+                f"DENY {pending.nonce}\n"
+                f"(Expires in {int(round(self.approval_timeout_seconds))}s)"
+            )
+            await self.send_message(
+                recipient_id=sender_email,
+                text=prompt_text,
+                subject=f"Approval Required ({pending.nonce}): {reply_subject}",
+                in_reply_to=message_id,
+            )
+
+        approval_handler = self.build_approval_handler(
+            chat_id=sender_email,
+            requester_id=sender_email,
+            send_prompt=_send_approval_prompt,
+        )
+
         prompt = body or subject
         response_text = await self.process_user_query(
             user_id=sender_email,
             query=prompt,
             user_display_name=parsed["from_name"],
+            approval_handler=approval_handler,
         )
 
         # 4. Reply via SMTP with Thread Continuity
@@ -379,15 +509,86 @@ class EmailAdapter(BaseAdapter):
                     pass
 
         try:
-            fetched_emails = await asyncio.to_thread(_fetch_sync)
-            processed_mids: List[Any] = []
+            async with self._imap_lock:
+                fetched_emails = await asyncio.to_thread(_fetch_sync)
+
+            priority_items: List[Tuple[Any, bytes, Dict[str, Any], str]] = []
+            normal_items: List[Tuple[Any, bytes, Dict[str, Any], str]] = []
+            batch_keys: Set[str] = set()
+
             for mid, raw_bytes in fetched_emails:
-                res = await self.handle_incoming_email(raw_bytes)
+                parsed = parse_email_message(raw_bytes)
+                dedup_key = parsed.get("message_id") or hashlib.sha256(raw_bytes).hexdigest()
+                if dedup_key in self._inflight_email_keys or dedup_key in batch_keys:
+                    continue
+                batch_keys.add(dedup_key)
+
+                sender_email = parsed.get("from_email") or ""
+                is_priority_approval = bool(
+                    sender_email
+                    and self.security_manager.is_allowed(sender_email)
+                    and _extract_email_approval_command(
+                        parsed.get("subject", ""),
+                        parsed.get("body", ""),
+                    )
+                    is not None
+                )
+                if is_priority_approval:
+                    priority_items.append((mid, raw_bytes, parsed, dedup_key))
+                else:
+                    normal_items.append((mid, raw_bytes, parsed, dedup_key))
+
+            immediate_seen_mids: List[Any] = []
+            for mid, raw_bytes, parsed, _dedup_key in priority_items:
+                res = await self.handle_incoming_email(raw_bytes, _parsed=parsed)
                 if res:
                     results.append(res)
-                    processed_mids.append(mid)
-            if mark_seen and processed_mids:
-                await asyncio.to_thread(_mark_seen_sync, processed_mids)
+                    immediate_seen_mids.append(mid)
+
+            if mark_seen and immediate_seen_mids:
+                async with self._imap_lock:
+                    await asyncio.to_thread(_mark_seen_sync, immediate_seen_mids)
+
+            async def _run_email_task(
+                m_id: Any,
+                raw: bytes,
+                p_data: Dict[str, Any],
+                d_key: str,
+            ) -> None:
+                try:
+                    res = await self.handle_incoming_email(raw, _parsed=p_data)
+                    if res and mark_seen and not self._stopping:
+                        async with self._imap_lock:
+                            await asyncio.to_thread(_mark_seen_sync, [m_id])
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error(
+                        "Background email processing error for %s: %s",
+                        p_data.get("from_email"),
+                        exc,
+                        exc_info=True,
+                    )
+                finally:
+                    self._inflight_email_keys.discard(d_key)
+
+            for mid, raw_bytes, parsed, dedup_key in normal_items:
+                if self._stopping:
+                    break
+                self._inflight_email_keys.add(dedup_key)
+                task = self.track_background_task(
+                    _run_email_task(mid, raw_bytes, parsed, dedup_key),
+                    name=f"email:{parsed.get('from_email') or 'unknown'}:{uuid.uuid4().hex[:6]}",
+                )
+                results.append(
+                    {
+                        "status": "accepted",
+                        "sender": parsed.get("from_email", ""),
+                        "subject": parsed.get("subject", ""),
+                        "message_id": parsed.get("message_id", ""),
+                        "task_id": task.get_name(),
+                    }
+                )
         except Exception as exc:
             if raise_on_error:
                 raise
@@ -537,21 +738,18 @@ class EmailAdapter(BaseAdapter):
 
         self._stopping = False
         self._is_connected = True
-        self._poll_task = asyncio.create_task(self._poll_loop())
-        self._background_tasks.add(self._poll_task)
-        self._poll_task.add_done_callback(self._background_tasks.discard)
+        self._poll_task = self.track_background_task(
+            self._poll_loop(),
+            name="email_poll_loop",
+        )
         logger.info("Email adapter daemon started.")
 
     async def stop(self) -> None:
-        """Halts email polling daemon."""
+        """Halts email polling daemon, cancels pending approvals, and drains background tasks."""
         self._stopping = True
-        if self._poll_task and not self._poll_task.done():
-            self._poll_task.cancel()
-            try:
-                await self._poll_task
-            except asyncio.CancelledError:
-                pass
-
+        self._approval_coordinator.cancel_all(platform="email")
+        await self.drain_background_tasks()
+        self._inflight_email_keys.clear()
         self._is_connected = False
         logger.info("Email adapter daemon stopped.")
 

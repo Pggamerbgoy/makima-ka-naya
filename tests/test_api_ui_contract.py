@@ -305,3 +305,48 @@ def test_rest_chat_respects_disabled_tool_gateway(tmp_path: Path) -> None:
         if item.get("role") == "tool"
     ]
     assert any("[TOOL_NOT_AVAILABLE: destructive_demo]" in value for value in tool_messages)
+
+
+def test_websocket_streams_chunks_and_defaults_to_auto_thinking(tmp_path: Path) -> None:
+    class StreamingRouter(ContractRouter):
+        async def execute_with_fallback(
+            self,
+            task: str,
+            messages: List[Message],
+            system_prompt: Optional[str] = None,
+            tools: Optional[List[Dict[str, Any]]] = None,
+            temperature: float = 0.7,
+            max_tokens: Optional[int] = None,
+            preferred_backend: Optional[str] = None,
+            on_chunk: Optional[Any] = None,
+            **kwargs: Any,
+        ) -> ProviderResponse:
+            assert on_chunk is not None
+            for piece in ("Fast ", "streamed ", "reply"):
+                cb = on_chunk(piece)
+                if cb is not None:
+                    await cb
+            return ProviderResponse(content="Fast streamed reply", model="stream-mock", finish_reason="stop")
+
+    registry = ToolRegistry()
+    app = create_app(
+        engine=HermesAgentEngine(router=StreamingRouter(), enable_implicit_learning=False),
+        registry=registry,
+        ui_state_path=tmp_path / "ui_state.json",
+        session_db_path=tmp_path / "sessions.sqlite3",
+    )
+    client = TestClient(app)
+    assert client.get("/api/settings").json()["settings"]["thinking_mode"] == "auto"
+
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "user_message", "task_id": "stream-1", "session_id": "s-stream", "content": "hi"})
+        events: List[Dict[str, Any]] = []
+        for _ in range(15):
+            ev = ws.receive_json()
+            events.append(ev)
+            if ev["type"] == "status" and ev.get("stage") == "completed":
+                break
+        chunks = [e["delta"] for e in events if e["type"] == "chunk"]
+        assert chunks == ["Fast ", "streamed ", "reply"]
+        assert any(e["type"] == "status" and e.get("stage") == "generating_response" for e in events)
+        assert next(e for e in events if e["type"] == "message")["content"] == "Fast streamed reply"

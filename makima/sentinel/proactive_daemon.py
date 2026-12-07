@@ -209,7 +209,7 @@ def _build_suggestion(trigger_type: str, context: Dict[str, Any]) -> str:
             f"User context: trigger={trigger_type}, active_app={app_label}, "
             f"habit={habit_label}, hour={hour}. "
             f"In ONE short friendly Hinglish sentence (max 15 words), suggest a proactive action "
-            f"Makima could do for the user right now (e.g. open apps, play music)."
+            f"NEURIX AI could do for the user right now (e.g. open apps, play music)."
         )
         payload = {
             "prompt": prompt,
@@ -327,7 +327,7 @@ def _dispatch_toast(
 
     try:
         res = win11toast.toast(
-            "Makima 🤖",
+            "NEURIX AI 🤖",
             suggestion,
             buttons=["Haan, Karo", "Abhi Nahi"],
             on_click=_on_click,
@@ -338,7 +338,7 @@ def _dispatch_toast(
     except Exception as exc:
         logger.debug("Toast with callbacks had issue (%s); falling back to direct win11toast.", exc)
         try:
-            res2 = win11toast.toast("Makima 🤖", suggestion, buttons=["Haan, Karo", "Abhi Nahi"])
+            res2 = win11toast.toast("NEURIX AI 🤖", suggestion, buttons=["Haan, Karo", "Abhi Nahi"])
             if isinstance(res2, dict):
                 _handle_response(str(res2.get("arguments", "")))
         except Exception as exc2:

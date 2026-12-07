@@ -340,8 +340,8 @@ def _send_default_notification(payload: Dict[str, Any]) -> bool:
     try:
         from makima.tools.os.notifications import show_desktop_notification
 
-        title = f"Makima reminder: {str(payload.get('name') or 'Scheduled job')[:100]}"
-        message = str(payload.get("prompt") or "A scheduled Makima job has fired.")[:1800]
+        title = f"NEURIX AI reminder: {str(payload.get('name') or 'Scheduled job')[:100]}"
+        message = str(payload.get("prompt") or "A scheduled NEURIX AI job has fired.")[:1800]
         result = show_desktop_notification(title=title, message=message)
         return bool(isinstance(result, dict) and result.get("success"))
     except Exception as exc:

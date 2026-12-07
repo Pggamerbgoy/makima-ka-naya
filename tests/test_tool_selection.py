@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, Iterable, List
 
@@ -1220,3 +1221,45 @@ async def test_always_loaded_core_metadata_stays_warm_without_violating_scope_or
     assert "tail_tool_09" in selected_names
     assert "close_application" in selected_names
     assert "excluded_secret_tool" not in selected_names
+
+
+def test_tool_selection_disk_vector_cache_reuses_persisted_vectors(tmp_path: Path) -> None:
+    from makima.config import ToolSelectionConfig
+
+    embed_batches: List[List[str]] = []
+
+    class CountingEmbedding:
+        def embed(self, texts: Iterable[str]) -> List[List[float]]:
+            batch = list(texts)
+            embed_batches.append(batch)
+            return [
+                [1.0, 0.0, 0.0] if ("close_application" in t or "close desktop" in t) else [0.0, 1.0, 0.0]
+                for t in batch
+            ]
+
+    cfg = ToolSelectionConfig(
+        enabled=True,
+        embedding_model="counting-test-v1",
+        minimum_candidates=1,
+        max_candidates=1,
+        minimum_similarity=0.5,
+        llm_intent_decomposition=False,
+    )
+    schemas = [
+        schema("close_application", "Close a desktop application window."),
+        schema("control_media", "Pause or play media playback."),
+    ]
+    vec_path = tmp_path / "tool_view_vectors.npz"
+
+    sel1 = ToolSelectionService(cfg, embedding_factory=lambda _m: CountingEmbedding(), vector_cache_path=vec_path)
+    ranked1 = sel1.rank_schemas(schemas, "close desktop app", top_k=1)
+    assert ranked1[0][0]["function"]["name"] == "close_application"
+    assert vec_path.is_file() and vec_path.with_suffix(".json").is_file()
+    assert len(embed_batches[0]) == 2  # initial catalog embedding + query next
+
+    embed_batches.clear()
+    sel2 = ToolSelectionService(cfg, embedding_factory=lambda _m: CountingEmbedding(), vector_cache_path=vec_path)
+    ranked2 = sel2.rank_schemas(schemas, "close desktop app", top_k=1)
+    assert ranked2[0][0]["function"]["name"] == "close_application"
+    # Second instance must only embed the query; catalog texts load from disk cache.
+    assert embed_batches == [["User request and current task context: close desktop app"]]

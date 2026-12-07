@@ -36,9 +36,26 @@ class SleepConsolidationPlan(BaseModel):
     episode_digest: Optional[str] = Field(default=None, max_length=700)
 
 
-SYSTEM_PROMPT = """You are Makima's background memory consolidator. Return only a JSON object matching:
+SYSTEM_PROMPT = """You are NEURIX AI's background memory consolidator. Return only a JSON object matching:
 {"fact_ops":[{"op":"ADD|UPDATE|SUPERSEDE|NOOP","target_id":null,"kind":"profile|preference|project_fact|habit","content":"","confidence":0.85}],"block_updates":[{"block":"user_profile|preferences|active_projects|working_notes","new_content":""}],"episode_digest":null}
 Use only durable, useful facts. Ignore one-off commands and transient task state. Never store passwords, OTPs, API keys, payment details, or secrets. Use SUPERSEDE with the exact active fact ID when a fact changes. Include only blocks that need a real update and stay within the supplied character cap. Digest only meaningful work, decisions, and outcomes."""
+
+
+def _extract_json_object(raw: str) -> str:
+    """Strip markdown code fences or prose framing around a JSON object."""
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if 0 <= start < end:
+        return text[start : end + 1]
+    return text
 
 
 class SleepTimeConsolidator:
@@ -64,7 +81,7 @@ class SleepTimeConsolidator:
             temperature=0.0,
             max_tokens=900,
         )
-        raw = (getattr(result, "content", "") or "").strip()
+        raw = _extract_json_object(getattr(result, "content", "") or "")
         plan = SleepConsolidationPlan.model_validate_json(raw)
         known_ids = {
             str(item.get("id"))

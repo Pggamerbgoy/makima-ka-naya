@@ -42,9 +42,7 @@ from makima.runtime import (
     build_engine,
     build_plugin_manager,
     build_registry,
-    filter_poisoned_history,
-    load_session_messages,
-    rehydrate_session_store_messages,
+    rehydrate_combined_session_history,
 )
 from makima.tools.filesystem.safe_io import (
     BoundaryTraversalError,
@@ -65,6 +63,8 @@ class ChatRequest(BaseModel):
     message: Optional[str] = Field(default=None, description="Alias for prompt.")
     messages: Optional[List[Dict[str, Any]]] = Field(default=None, description="Pre-existing conversation turns.")
     task: Optional[str] = Field(default="fast_chat", description="Task classification for ParetoRouter.")
+    preferred_backend: Optional[str] = Field(default=None, description="Preferred backend provider name.")
+    backend: Optional[str] = Field(default=None, description="Alias for preferred_backend.")
     system_prompt: Optional[str] = Field(default=None, description="Custom system prompt.")
     temperature: float = Field(default=0.2, ge=0.0, le=2.0, description="Sampling temperature.")
     max_turns: Optional[int] = Field(default=None, ge=1, le=100, description="Maximum execution turns.")
@@ -240,7 +240,12 @@ def _ui_dist_path() -> Path:
     configured = os.getenv("MAKIMA_UI_DIST_DIR", "")
     if configured.strip():
         return Path(configured).expanduser().resolve()
-    return Path(__file__).resolve().parents[2] / "apps" / "chat_ui" / "dist"
+    repo_root = Path(__file__).resolve().parents[2]
+    new_dist = repo_root / "apps" / "chat_ui_new" / "dist"
+    legacy_dist = repo_root / "apps" / "chat_ui" / "dist"
+    if new_dist.is_dir() or not legacy_dist.is_dir():
+        return new_dist
+    return legacy_dist
 
 
 def _read_ui_state(path: Path) -> Dict[str, Any]:
@@ -336,7 +341,68 @@ def create_app(
                 await app.state.plugin_manager.load_all(app.state.registry)
             except Exception as exc:
                 logger.warning(f"Error loading plugins on startup: {exc}")
-        yield
+
+        async def _warmup_runtime() -> None:
+            try:
+                # Defer slightly so ephemeral TestClient requests complete before loading heavy ONNX models.
+                await asyncio.sleep(0.25)
+                eng = getattr(app.state, "engine", None)
+                reg = getattr(app.state, "registry", None)
+                router = getattr(eng, "router", None) if eng is not None else None
+                if type(router) is not ParetoRouter:
+                    return
+                if hasattr(router, "initialize") and not getattr(router, "_initialized", False):
+                    await router.initialize()
+                selector = getattr(eng, "tool_selector", None) if eng is not None else None
+                if selector is not None and reg is not None and hasattr(selector, "warmup"):
+                    schemas = reg.get_schemas()
+                    meta = {
+                        str(getattr(t, "name", "")): t
+                        for t in reg.list_tools()
+                        if getattr(t, "name", None)
+                    }
+                    await selector.warmup(schemas, tool_metadata=meta)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Startup warmup skipped cleanly: %s", exc)
+
+        async def _idle_consolidation_loop() -> None:
+            try:
+                await asyncio.sleep(5.0)
+                eng = getattr(app.state, "engine", None)
+                router = getattr(eng, "router", None) if eng is not None else None
+                consolidator = getattr(eng, "sleep_consolidator", None) if eng is not None else None
+                if type(router) is not ParetoRouter or consolidator is None:
+                    return
+                mem_cfg = getattr(get_app_settings(), "memory", None)
+                idle_s = int(
+                    getattr(eng, "memory_idle_seconds", None)
+                    or getattr(mem_cfg, "consolidation_idle_seconds", 60)
+                )
+                sweep_minutes = int(getattr(mem_cfg, "consolidation_sweep_minutes", 10))
+                sweep_interval_s = max(60, sweep_minutes * 60)
+                while True:
+                    await asyncio.sleep(sweep_interval_s)
+                    await consolidator.sweep_idle_sessions(idle_seconds=idle_s)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Idle sleep-consolidation sweep stopped cleanly: %s", exc)
+
+        warmup_task = asyncio.create_task(_warmup_runtime(), name="neurix_startup_warmup")
+        sweep_task = asyncio.create_task(_idle_consolidation_loop(), name="neurix_sleep_consolidation_sweep")
+        app.state.active_tasks.add(warmup_task)
+        app.state.active_tasks.add(sweep_task)
+        warmup_task.add_done_callback(app.state.active_tasks.discard)
+        sweep_task.add_done_callback(app.state.active_tasks.discard)
+        try:
+            yield
+        finally:
+            for bg_task in (warmup_task, sweep_task):
+                if not bg_task.done():
+                    bg_task.cancel()
+            await asyncio.gather(warmup_task, sweep_task, return_exceptions=True)
         # Teardown sequence
         # 0. Cancel active background execution tasks
         if hasattr(app.state, "active_tasks") and app.state.active_tasks:
@@ -406,7 +472,7 @@ def create_app(
                 logger.debug(f"Error closing plugin manager: {exc}")
 
     app = FastAPI(
-        title="Makima v2 API",
+        title="NEURIX AI API",
         version=makima.__version__,
         description="Autonomous Multi-Platform AI Desktop Assistant API Server",
         lifespan=lifespan,
@@ -434,7 +500,7 @@ def create_app(
     persisted = _read_ui_state(app.state.ui_state_path)
     app.state.ui_settings = {
         "theme": "dark",
-        "persona": "Makima",
+        "persona": "NEURIX AI",
         "active_backend": "",
         "language": "en",
         "max_turns": 30,
@@ -444,7 +510,7 @@ def create_app(
         "read_aloud": False,
         "wake_word_enabled": True,
         "jarvis_mode": True,
-        "wake_words": ["makima", "hey makima", "jarvis", "suno makima"],
+        "wake_words": ["neurix", "hey neurix", "neurix ai", "jarvis", "suno neurix"],
         "followup_window_s": 10.0,
         "auto_listen_on_start": True,
         "voice_name": "",
@@ -452,7 +518,7 @@ def create_app(
         "voice_speed": 1.0,
         "ws_url": "/ws",
         "system_prompt": "",
-        "thinking_mode": "on",
+        "thinking_mode": "auto",
     }
     persisted_settings = persisted.get("settings", {})
     if isinstance(persisted_settings, dict):
@@ -485,7 +551,7 @@ def create_app(
             "health": "not_configured",
             "description": desc,
             "supported": True,
-            "detail": "Configure this integration in the Makima backend; secrets are never stored in the browser.",
+            "detail": "Configure this integration in the NEURIX AI backend; secrets are never stored in the browser.",
             "last_checked": None,
         }
         for key, (name, category, auth_type, desc) in app_connectors.items()
@@ -743,7 +809,7 @@ def create_app(
                     "https://api.github.com/user",
                     headers={
                         "Authorization": f"Bearer {cred}",
-                        "User-Agent": "Makima-Desktop-Assistant",
+                        "User-Agent": "NEURIX-AI-Desktop-Assistant",
                         "Accept": "application/vnd.github+json",
                     },
                     timeout=8.0,
@@ -1182,47 +1248,6 @@ def create_app(
                 detail="Either 'prompt' or non-empty 'messages' must be provided.",
             )
 
-        # Parse messages if provided
-        parsed_messages: Optional[List[Message]] = None
-        if body.messages:
-            parsed_messages = [
-                Message(
-                    role=m.get("role", "user"),
-                    content=m.get("content", ""),
-                    name=m.get("name"),
-                    tool_call_id=m.get("tool_call_id"),
-                )
-                for m in body.messages
-            ]
-        elif body.session_id:
-            if eng and eng.episodic_memory is not None:
-                try:
-                    episodic_msgs = await load_session_messages(
-                        eng,
-                        body.session_id,
-                        current_prompt=effective_prompt,
-                    )
-                    if episodic_msgs:
-                        parsed_messages = filter_poisoned_history(episodic_msgs)
-                except Exception as exc:
-                    logger.debug("Episodic history load in /api/chat skipped: %s", exc)
-
-            if parsed_messages is None:
-                session = request.app.state.session_store.get_session(body.session_id)
-                if session is None:
-                    try:
-                        session = request.app.state.session_store.create_session(
-                            title=(effective_prompt or "API Chat")[:60],
-                            session_id=body.session_id,
-                        )
-                    except sqlite3.IntegrityError:
-                        session = request.app.state.session_store.get_session(body.session_id) or {"messages": []}
-                parsed_messages = rehydrate_session_store_messages(
-                    session.get("messages", []),
-                    allowed_roles=("user", "assistant", "tool"),
-                    strip_empty=False,
-                )
-
         try:
             reg = request.app.state.registry or get_registry(auto_discover=True)
             # REST chat must enforce the same disabled-tool state and shared
@@ -1232,6 +1257,57 @@ def create_app(
                 lambda: getattr(request.app.state, "disabled_tools", set()),
                 approval_policy="fail_closed",
             )
+            ui_cfg = getattr(request.app.state, "ui_settings", {}) or {}
+            active_task = body.task or "fast_chat"
+            raw_backend = (
+                body.preferred_backend
+                or body.backend
+                or ui_cfg.get("active_backend")
+                or None
+            )
+            preferred_backend = (
+                str(raw_backend).strip()
+                if raw_backend and str(raw_backend).strip().lower() != "auto"
+                else None
+            )
+
+            # Parse messages if provided, otherwise rehydrate combined EpisodicMemory + SessionStore
+            parsed_messages: Optional[List[Message]] = None
+            if body.messages:
+                parsed_messages = [
+                    Message(
+                        role=m.get("role", "user"),
+                        content=m.get("content", ""),
+                        name=m.get("name"),
+                        tool_call_id=m.get("tool_call_id"),
+                    )
+                    for m in body.messages
+                ]
+            elif body.session_id:
+                session = request.app.state.session_store.get_session(body.session_id)
+                if session is None:
+                    try:
+                        request.app.state.session_store.create_session(
+                            title=(effective_prompt or "API Chat")[:60],
+                            session_id=body.session_id,
+                        )
+                    except sqlite3.IntegrityError:
+                        pass
+                try:
+                    parsed_messages = await rehydrate_combined_session_history(
+                        engine=eng,
+                        session_store=request.app.state.session_store,
+                        session_id=body.session_id,
+                        current_prompt=effective_prompt,
+                        active_task=active_task,
+                        preferred_backend=preferred_backend,
+                        tool_schemas=execution_gateway.get_schemas(),
+                        strip_empty_store=False,
+                    )
+                except Exception as rehydrate_exc:
+                    logger.warning("REST session history rehydration failed for '%s': %s", body.session_id, rehydrate_exc)
+                    parsed_messages = []
+
             user_message_id = f"message_{uuid.uuid4().hex}"
             if body.session_id and effective_prompt:
                 if request.app.state.session_store.get_session(body.session_id) is None:
@@ -1252,13 +1328,16 @@ def create_app(
             result = await eng.run(
                 prompt=effective_prompt,
                 messages=parsed_messages,
-                system_prompt=body.system_prompt,
+                system_prompt=body.system_prompt or ui_cfg.get("system_prompt") or None,
                 tools=execution_gateway,
                 tool_executor=execution_gateway.execute,
-                task=body.task or "fast_chat",
+                task=active_task,
                 temperature=body.temperature,
                 max_turns=body.max_turns,
+                preferred_backend=preferred_backend,
                 session_id=body.session_id,
+                thinking_mode=ui_cfg.get("thinking_mode"),
+                history_preloaded=bool(parsed_messages or body.messages is not None),
             )
 
             if body.session_id:
@@ -1310,7 +1389,7 @@ def create_app(
             )
         except Exception as exc:
             logger.exception("Error executing chat request: %s", exc)
-            raise HTTPException(status_code=500, detail="Makima could not complete this request.")
+            raise HTTPException(status_code=500, detail="NEURIX AI could not complete this request.")
 
     @app.get("/api/workspace/files/{file_path:path}", tags=["Files"])
     async def serve_workspace_file(file_path: str) -> FileResponse:
@@ -1365,11 +1444,11 @@ def create_app(
                 return HTMLResponse(
                     content=(
                         "<!doctype html><html><head><meta charset='utf-8'>"
-                        "<title>Makima Backend Server Active</title></head>"
+                        "<title>NEURIX AI Backend Server Active</title></head>"
                         "<body style='font-family:system-ui,sans-serif;padding:2rem;background:#0d0b18;color:#f3effa'>"
-                        "<h1>Makima Backend Server Active</h1>"
+                        "<h1>NEURIX AI Backend Server Active</h1>"
                         "<p>The API server is running, but the frontend build output was not found.</p>"
-                        "<p>Build the UI bundle with: <code>npm run build --prefix apps/chat_ui</code></p>"
+                        "<p>Build the UI bundle with: <code>npm run build --prefix apps/chat_ui_new</code></p>"
                         "</body></html>"
                     ),
                     status_code=200,

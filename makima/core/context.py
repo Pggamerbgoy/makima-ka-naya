@@ -6,14 +6,45 @@ Zero-Hardcoding Guarantee: Dynamically adapts to active model context limits and
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Sequence, Tuple
 
 from makima.provider.adapters.base import Message
 
 logger = logging.getLogger("makima.core.context")
+
+POISON_RESPONSE_PREFIXES: tuple[str, ...] = (
+    "NEURIX AI could not complete this task.",
+    "Makima could not complete this task.",
+    "Task cancelled.",
+    "[MAX_TURNS_EXCEEDED]",
+)
+
+POISON_RECOVERY_PLACEHOLDER = (
+    "[Earlier turn did not complete; preceding user context is retained for reference only.]"
+)
+
+
+def filter_poisoned_history(messages: Sequence[Message]) -> List[Message]:
+    """
+    Preserve user context across failed/cancelled turns by replacing poisoned assistant
+    stubs with a bounded non-actionable completion marker instead of dropping user turns
+    or leaving adjacent unanswered user prompts that Gemini would merge together.
+    """
+    filtered: List[Message] = []
+    for msg in messages:
+        content_text = str(msg.content or "").lstrip()
+        if msg.role == "assistant" and any(
+            content_text.startswith(prefix) for prefix in POISON_RESPONSE_PREFIXES
+        ):
+            if filtered and not str(filtered[-1].content or "").endswith(POISON_RECOVERY_PLACEHOLDER):
+                filtered.append(Message(role="assistant", content=POISON_RECOVERY_PLACEHOLDER))
+            continue
+        filtered.append(msg)
+    return filtered
 
 # Attempt optional tiktoken import with graceful zero-dependency fallback
 try:
@@ -154,6 +185,18 @@ class ContextCompressor:
 
     DEFAULT_MAX_TOKENS = 286_000
 
+    _MODEL_LIMIT_RULES: Tuple[Tuple[Tuple[str, ...], int], ...] = (
+        (("gemini", "flash"), 1000000),
+        (("nvidia_nim", "nemotron"), 131072),
+        (("openrouter_free",), 64000),
+        (("groq", "gpt-oss", "llama-3.3"), 128000),
+        (("qwen", "glm", "deepseek", "kimi"), 286000),
+        (("claude",), 200000),
+        (("gpt-4",), 128000),
+        (("8k", "llama-3-8b"), 8192),
+        (("32k",), 32768),
+    )
+
     def __init__(
         self,
         max_tokens: int = DEFAULT_MAX_TOKENS,
@@ -161,12 +204,14 @@ class ContextCompressor:
         head_turns: int = 2,
         tail_turns: int = 8,
         token_counter: Optional[TokenCounter] = None,
+        min_tail_user_turns: int = 0,
     ):
         self.max_tokens = max_tokens
         self.threshold_ratio = threshold_ratio
         self.head_turns = head_turns
         self.tail_turns = tail_turns
         self.counter = token_counter or _DEFAULT_COUNTER
+        self.min_tail_user_turns = max(0, int(min_tail_user_turns))
 
     @property
     def trigger_token_budget(self) -> int:
@@ -179,22 +224,13 @@ class ContextCompressor:
         if not model:
             return None
         m = model.lower().strip()
-        if "gemini" in m or "flash" in m:
-            return 1000000
-        elif "qwen" in m and "coder" in m:
+        if "qwen" in m and "coder" in m:
             return 131072
-        elif "claude-3-5-sonnet" == m or "claude-3.5-sonnet" == m:
+        if m in ("claude-3-5-sonnet", "claude-3.5-sonnet"):
             return 128000
-        elif "qwen" in m or "glm" in m or "deepseek" in m or "kimi" in m:
-            return 286000
-        elif "claude" in m:
-            return 200000
-        elif "gpt-4" in m:
-            return 128000
-        elif "8k" in m or "llama-3-8b" in m:
-            return 8192
-        elif "32k" in m:
-            return 32768
+        for keywords, limit in ContextCompressor._MODEL_LIMIT_RULES:
+            if any(kw in m for kw in keywords):
+                return limit
         return None
 
     def estimate_tokens(
@@ -249,6 +285,29 @@ class ContextCompressor:
             thought_parts=getattr(msg, "thought_parts", None),
         )
 
+    def _resolve_positional_model(
+        self, system_prompt: Optional[str], model: Optional[str]
+    ) -> Tuple[Optional[str], Optional[str]]:
+        if isinstance(system_prompt, str) and not model:
+            lower_sp = system_prompt.lower().strip()
+            model_hints = (
+                "gemini", "gpt", "claude", "qwen", "glm", "ollama",
+                "alibaba", "nvidia", "nemotron", "groq", "llama", "deepseek",
+            )
+            if any(k in lower_sp for k in model_hints) and " " not in lower_sp and "\n" not in lower_sp:
+                return None, system_prompt
+        return system_prompt, model
+
+    def _resolve_limit(self, max_tokens: Optional[int], model: Optional[str]) -> int:
+        limit = max_tokens
+        if limit is None and self.max_tokens != self.DEFAULT_MAX_TOKENS:
+            limit = self.max_tokens
+        elif limit is None and model:
+            limit = self.get_model_context_limit(model)
+        if limit is None:
+            limit = self.max_tokens
+        return limit
+
     def needs_compression(
         self,
         messages: List[Message],
@@ -259,14 +318,7 @@ class ContextCompressor:
         """
         Checks if conversation exceeds the compression threshold budget.
         """
-        limit = max_tokens
-        if limit is None and self.max_tokens != self.DEFAULT_MAX_TOKENS:
-            limit = self.max_tokens
-        elif limit is None and model:
-            limit = self.get_model_context_limit(model)
-        if limit is None:
-            limit = self.max_tokens
-
+        limit = self._resolve_limit(max_tokens, model)
         budget = int(limit * self.threshold_ratio)
         current = self.estimate_tokens(messages, system_prompt=system_prompt)
         return current > budget
@@ -323,6 +375,85 @@ class ContextCompressor:
 
         return "\n".join(bullets)
 
+    def _align_tail_tool_boundary(
+        self, clamped_messages: List[Message], head_end: int, tail_start: int
+    ) -> int:
+        while tail_start > head_end and clamped_messages[tail_start].role == "tool":
+            tail_start -= 1
+            if tail_start > head_end and clamped_messages[tail_start].tool_calls:
+                break
+        return tail_start
+
+    def _prepare_compression_slices(
+        self,
+        messages: List[Message],
+        system_prompt: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        model: Optional[str] = None,
+    ) -> Tuple[Optional[str], int, List[Message], int, int]:
+        system_prompt, model = self._resolve_positional_model(system_prompt, model)
+        resolved_limit = self._resolve_limit(max_tokens, model)
+        clamped_messages = [self._clamp_large_message(m) for m in messages]
+        total_msgs = len(clamped_messages)
+        if total_msgs <= 2:
+            return system_prompt, resolved_limit, clamped_messages, 0, 0
+
+        if total_msgs <= self.head_turns + self.tail_turns:
+            head_end = 1
+            orig_tail_start = total_msgs - 1
+        else:
+            head_end = min(self.head_turns, total_msgs)
+            orig_tail_start = max(head_end, total_msgs - self.tail_turns)
+
+        while head_end < total_msgs and clamped_messages[head_end].role == "tool":
+            head_end += 1
+
+        tail_start = orig_tail_start
+        if self.min_tail_user_turns > 0:
+            tail_users = sum(1 for m in clamped_messages[tail_start:] if m.role == "user")
+            while tail_users < self.min_tail_user_turns and tail_start > head_end:
+                tail_start -= 1
+                if clamped_messages[tail_start].role == "user":
+                    tail_users += 1
+
+        tail_start = self._align_tail_tool_boundary(clamped_messages, head_end, tail_start)
+        if head_end >= tail_start and self.min_tail_user_turns > 0:
+            tail_start = self._align_tail_tool_boundary(clamped_messages, head_end, orig_tail_start)
+
+        return system_prompt, resolved_limit, clamped_messages, head_end, tail_start
+
+    def _finalize_compressed(
+        self,
+        clamped_messages: List[Message],
+        head_end: int,
+        tail_start: int,
+        summary_body: str,
+        system_prompt: Optional[str],
+        max_tokens: int,
+    ) -> List[Message]:
+        middle = clamped_messages[head_end:tail_start]
+        tail = clamped_messages[tail_start:]
+        summary_content = (
+            f"[CONTEXT COMPRESSED: {len(middle)} middle turns omitted to conserve context window.\n"
+            f"Condensed History Summary:\n{summary_body}\n"
+            f"End of compressed history. Proceed with latest context below.]"
+        )
+        compression_notice = Message(role="system", content=summary_content)
+        compressed = clamped_messages[:head_end] + [compression_notice] + tail
+
+        if max_tokens >= 1000 and self.estimate_tokens(compressed, system_prompt=system_prompt) > max_tokens:
+            while len(tail) > 2 and self.estimate_tokens(compressed, system_prompt=system_prompt) > max_tokens:
+                tail = tail[1:]
+                while len(tail) > 1 and tail[0].role == "tool":
+                    tail = tail[1:]
+                compressed = clamped_messages[:head_end] + [compression_notice] + tail
+
+        logger.info(
+            f"Context compressed: {len(clamped_messages)} messages -> {len(compressed)} messages "
+            f"({len(middle)} middle turns distilled)."
+        )
+        return compressed
+
     def compress(
         self,
         messages: List[Message],
@@ -336,86 +467,85 @@ class ContextCompressor:
         leaving Head (initial goals) and Tail (recent turns) intact while
         compacting middle turns and clamping oversized messages.
         """
-        # Handle positional model parameter: compress(messages, "gemini-2.5-flash")
-        if isinstance(system_prompt, str) and not model:
-            lower_sp = system_prompt.lower().strip()
-            if any(k in lower_sp for k in ("gemini", "gpt", "claude", "qwen", "glm", "ollama", "alibaba")) and " " not in lower_sp and "\n" not in lower_sp:
-                model = system_prompt
-                system_prompt = None
-
-        limit = max_tokens
-        if limit is None and self.max_tokens != self.DEFAULT_MAX_TOKENS:
-            limit = self.max_tokens
-        elif limit is None and model:
-            limit = self.get_model_context_limit(model)
-        if limit is None:
-            limit = self.max_tokens
-        max_tokens = limit
-
-        # 1. Clamp any individual oversized messages (e.g. single large tool result turns)
-        clamped_messages = [self._clamp_large_message(m) for m in messages]
-
-        total_msgs = len(clamped_messages)
-        # Cannot separate middle turns if fewer than 3 messages, but oversized messages are already clamped
-        if total_msgs <= 2:
-            return clamped_messages
-
-        # 2. Determine Head (system prompt + initial user turns) and Tail (recent turns)
-        # If total_msgs <= head_turns + tail_turns, dynamically scale head/tail to allow middle compression
-        if total_msgs <= self.head_turns + self.tail_turns:
-            head_end = 1
-            tail_start = total_msgs - 1
-        else:
-            head_end = min(self.head_turns, total_msgs)
-            tail_start = max(head_end, total_msgs - self.tail_turns)
-
-        # 3. Tool Integrity Enforcement:
-        # A. Ensure Head does not separate an assistant tool-call turn from its tool response messages
-        while head_end < total_msgs and clamped_messages[head_end].role == "tool":
-            head_end += 1
-
-        # B. If the first message of Tail is a 'tool' role, its parent 'assistant' message
-        # containing the tool_calls definition must NOT be cut off into middle,
-        # otherwise upstream LLM APIs (OpenAI/Groq/Gemini) throw an unrecoverable 400.
-        while tail_start > head_end and clamped_messages[tail_start].role == "tool":
-            tail_start -= 1
-            if tail_start > head_end and clamped_messages[tail_start].tool_calls:
-                break
-
+        system_prompt, resolved_limit, clamped_messages, head_end, tail_start = (
+            self._prepare_compression_slices(
+                messages, system_prompt=system_prompt, max_tokens=max_tokens, model=model
+            )
+        )
         if head_end >= tail_start:
             return clamped_messages
 
-        tail = clamped_messages[tail_start:]
         middle = clamped_messages[head_end:tail_start]
-
-        # 4. Generate structured summary of middle turns
         summary_body = self._summarize_middle_turns(middle)
-        summary_content = (
-            f"[CONTEXT COMPRESSED: {len(middle)} middle turns omitted to conserve context window.\n"
-            f"Condensed History Summary:\n{summary_body}\n"
-            f"End of compressed history. Proceed with latest context below.]"
+        return self._finalize_compressed(
+            clamped_messages, head_end, tail_start, summary_body, system_prompt, resolved_limit
         )
 
-        compression_notice = Message(
-            role="system",
-            content=summary_content,
+    async def _summarize_middle_with_llm(
+        self,
+        middle: List[Message],
+        router: Any,
+        preferred_backend: Optional[str] = None,
+    ) -> Optional[str]:
+        """Use a fast LLM model to produce a high-recall semantic summary of middle turns."""
+        transcript = self._summarize_middle_turns(middle)
+        if not transcript:
+            return None
+        if len(transcript) > 12000:
+            transcript = transcript[:6000] + "\n...[middle omitted]...\n" + transcript[-6000:]
+        prompt = (
+            "Summarize the omitted middle conversation history into dense, factual bullet points.\n"
+            "STRICT RULES:\n"
+            "1. Preserve ALL user goals, constraints, preferences, decisions, and corrections.\n"
+            "2. Preserve EXACT file paths, symbol names, numbers, dates, URLs, and IDs.\n"
+            "3. Summarize key tool outcomes and unresolved follow-ups without fluff.\n\n"
+            f"OMITTED TURNS:\n{transcript}"
         )
+        try:
+            resp = await asyncio.wait_for(
+                router.execute_with_fallback(
+                    task="fast_chat",
+                    messages=[Message(role="user", content=prompt)],
+                    system_prompt="You are a lossless factual conversation compactor.",
+                    temperature=0.2,
+                    max_tokens=1024,
+                    preferred_backend=preferred_backend,
+                ),
+                timeout=12.0,
+            )
+            content = (getattr(resp, "content", None) or "").strip()
+            return content or None
+        except Exception as exc:
+            logger.debug("LLM middle-turn compaction failed (%s); falling back to deterministic summary.", exc)
+            return None
 
-        compressed = clamped_messages[:head_end] + [compression_notice] + tail
-
-        # 5. Progressive Tail Shrinking if still strictly exceeding hard token ceiling
-        # Ensures that in production (max_tokens >= 1000), even if the tail alone exceeds
-        # the model context limit, it is progressively pruned to prevent upstream API 400s
-        # while preserving unit test verbatim tail contracts on small mock budgets.
-        if max_tokens >= 1000 and self.estimate_tokens(compressed, system_prompt=system_prompt) > max_tokens:
-            while len(tail) > 2 and self.estimate_tokens(compressed, system_prompt=system_prompt) > max_tokens:
-                tail = tail[1:]
-                while len(tail) > 1 and tail[0].role == "tool":
-                    tail = tail[1:]
-                compressed = clamped_messages[:head_end] + [compression_notice] + tail
-
-        logger.info(
-            f"Context compressed: {total_msgs} messages -> {len(compressed)} messages "
-            f"({len(middle)} middle turns distilled)."
+    async def compress_async(
+        self,
+        messages: List[Message],
+        system_prompt: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        model: Optional[str] = None,
+        router: Any = None,
+        preferred_backend: Optional[str] = None,
+    ) -> List[Message]:
+        """Async semantic middle-turn compression using fast_chat with deterministic fallback."""
+        system_prompt, resolved_limit, clamped_messages, head_end, tail_start = (
+            self._prepare_compression_slices(
+                messages, system_prompt=system_prompt, max_tokens=max_tokens, model=model
+            )
         )
-        return compressed
+        if head_end >= tail_start:
+            return clamped_messages
+
+        middle = clamped_messages[head_end:tail_start]
+        summary_body: Optional[str] = None
+        if router is not None and hasattr(router, "execute_with_fallback"):
+            summary_body = await self._summarize_middle_with_llm(
+                middle, router=router, preferred_backend=preferred_backend
+            )
+        if not summary_body:
+            summary_body = self._summarize_middle_turns(middle)
+
+        return self._finalize_compressed(
+            clamped_messages, head_end, tail_start, summary_body, system_prompt, resolved_limit
+        )

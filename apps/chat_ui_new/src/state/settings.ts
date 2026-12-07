@@ -1,13 +1,14 @@
 import { create } from 'zustand';
 import { api, ApiError } from '../protocol/api';
 import type { UiSettings } from '../protocol/types';
+import { purgeAllDraftStorage } from '../features/chat/composerDrafts';
 import { connection } from './connection';
 import { useUi } from './ui';
 import { toast } from '../components/toast';
 
 export const DEFAULT_SETTINGS: UiSettings = {
   theme: 'dark',
-  persona: 'Default helpful assistant',
+  persona: 'NEURIX AI',
   active_backend: '',
   language: 'auto',
   max_turns: 30,
@@ -17,11 +18,11 @@ export const DEFAULT_SETTINGS: UiSettings = {
   read_aloud: false,
   wake_word_enabled: false,
   jarvis_mode: false,
-  wake_words: ['hey makima', 'jarvis'],
+  wake_words: ['hey neurix', 'neurix ai', 'jarvis'],
   followup_window_s: 10,
   auto_listen_on_start: false,
-  voice_name: 'default',
-  voice_model: 'standard',
+  voice_name: '',
+  voice_model: '',
   voice_speed: 1.0,
   ws_url: '',
   system_prompt: '',
@@ -66,6 +67,9 @@ export const useSettings = create<SettingsStore>((set, get) => ({
       const serverSettings = await api.getSettings();
       const merged: UiSettings = { ...DEFAULT_SETTINGS, ...serverSettings };
       set({ settings: merged, loaded: true, loading: false, error: null });
+      if (!merged.local_session_persistence) {
+        purgeAllDraftStorage();
+      }
       if (merged.theme) {
         useUi.getState().setTheme(merged.theme);
       }
@@ -104,6 +108,9 @@ export const useSettings = create<SettingsStore>((set, get) => ({
     try {
       const saved = await api.saveSettings(changedKeys);
       const mergedSaved: UiSettings = { ...DEFAULT_SETTINGS, ...saved };
+      if (!mergedSaved.local_session_persistence) {
+        purgeAllDraftStorage();
+      }
       if (saveSeq === latestSaveSeq) {
         set({ settings: mergedSaved, loaded: true, saving: false, lastSaved: Date.now(), error: null });
       } else {
@@ -136,6 +143,33 @@ export const useSettings = create<SettingsStore>((set, get) => ({
   },
 
   resetSettings: async () => {
-    return get().updateSettings(DEFAULT_SETTINGS);
+    const saveSeq = ++latestSaveSeq;
+    const previous = { ...get().settings };
+    set({ saving: true, error: null });
+
+    try {
+      const serverReset = await api.resetSettings();
+      const merged: UiSettings = { ...DEFAULT_SETTINGS, ...serverReset };
+      if (saveSeq === latestSaveSeq) {
+        set({ settings: merged, loaded: true, saving: false, lastSaved: Date.now(), error: null });
+        if (merged.theme) {
+          useUi.getState().setTheme(merged.theme);
+        }
+        if (!merged.local_session_persistence) {
+          purgeAllDraftStorage();
+        }
+        if (previous.ws_url !== merged.ws_url) {
+          connection.reconnect(merged.ws_url);
+        }
+      } else {
+        set({ saving: false });
+      }
+      return true;
+    } catch (err: unknown) {
+      const errorMsg = err instanceof Error ? err.message : 'Failed to reset settings';
+      set({ saving: false, error: errorMsg });
+      toast.error(errorMsg);
+      return false;
+    }
   },
 }));

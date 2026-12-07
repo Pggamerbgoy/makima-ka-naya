@@ -10,14 +10,15 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 import telegram
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -25,7 +26,7 @@ from telegram.ext import (
 )
 
 from makima.config import get_settings
-from makima.gateway.adapters.base import BaseAdapter, split_message
+from makima.gateway.adapters.base import BaseAdapter, PendingApproval, split_message
 
 if TYPE_CHECKING:
     from makima.core.engine import HermesAgentEngine
@@ -51,6 +52,7 @@ class TelegramAdapter(BaseAdapter):
         super().__init__(security_manager=security_manager, engine=engine)
         self._token = token or self._resolve_token()
         self._app: Optional[Application] = None
+        self._approval_prompt_states: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
     @property
     def name(self) -> str:
@@ -85,11 +87,19 @@ class TelegramAdapter(BaseAdapter):
                 "Provide token parameter or set TELEGRAM_BOT_TOKEN in environment."
             )
 
-        app = ApplicationBuilder().token(self._token).build()
+        app = ApplicationBuilder().token(self._token).concurrent_updates(True).build()
 
         # Wire handlers
         app.add_handler(CommandHandler("start", self.handle_start_command))
         app.add_handler(CommandHandler("pair", self.handle_pair_command))
+        app.add_handler(CommandHandler("approve", self.handle_approve_command))
+        app.add_handler(CommandHandler("deny", self.handle_deny_command))
+        app.add_handler(
+            CallbackQueryHandler(
+                self.handle_approval_callback,
+                pattern=r"^hitl:(allow|deny):[A-Za-z0-9]+$",
+            )
+        )
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text_message))
         app.add_handler(MessageHandler(filters.VOICE, self.handle_voice_message))
         app.add_handler(MessageHandler(filters.PHOTO, self.handle_photo_message))
@@ -173,15 +183,15 @@ class TelegramAdapter(BaseAdapter):
         if self.security_manager.is_user_authorized("telegram", user_id):
             welcome_text = (
                 f"👋 Hello {update.effective_user.first_name or 'there'}!\n\n"
-                "I am **Makima**, your autonomous AI desktop companion.\n"
+                "I am **NEURIX AI**, your autonomous AI desktop companion.\n"
                 "You are authorized. Send me any request or question to begin!"
             )
         else:
             welcome_text = (
-                f"👋 Welcome to **Makima**, {update.effective_user.first_name or 'there'}!\n\n"
+                f"👋 Welcome to **NEURIX AI**, {update.effective_user.first_name or 'there'}!\n\n"
                 "🔒 **Authorization Required**\n"
-                "This Makima instance is private. To connect your account:\n"
-                "1. Ask the host to generate a pairing code from the Makima console.\n"
+                "This NEURIX AI instance is private. To connect your account:\n"
+                "1. Ask the host to generate a pairing code from the NEURIX AI console.\n"
                 "2. Reply here with: `/pair <CODE>` (e.g. `/pair MK-4821`)\n\n"
                 f"Your Telegram ID: `{user_id}`"
             )
@@ -200,7 +210,7 @@ class TelegramAdapter(BaseAdapter):
         if self.security_manager.is_user_authorized("telegram", user_id):
             await context.bot.send_message(
                 chat_id=chat_id,
-                text="ℹ️ You are already paired and authorized to interact with Makima.",
+                text="ℹ️ You are already paired and authorized to interact with NEURIX AI.",
             )
             return
 
@@ -223,7 +233,7 @@ class TelegramAdapter(BaseAdapter):
                 text=(
                     "✅ **Pairing Successful!**\n\n"
                     "Your Telegram account has been permanently authorized.\n"
-                    "How can Makima assist you today?"
+                    "How can NEURIX AI assist you today?"
                 ),
                 parse_mode=telegram.constants.ParseMode.MARKDOWN,
             )
@@ -233,9 +243,225 @@ class TelegramAdapter(BaseAdapter):
                 text=(
                     "❌ **Pairing Failed**\n\n"
                     "The provided pairing code is invalid, already consumed, or expired.\n"
-                    "Please generate a fresh code on the Makima host console."
+                    "Please generate a fresh code on the NEURIX AI host console."
                 ),
             )
+
+    def _build_approval_handler(
+        self,
+        *,
+        bot: Any,
+        chat_id: Union[str, int],
+        requester_id: Union[str, int],
+    ) -> Callable[..., Any]:
+        """Builds a plain-text + InlineKeyboardMarkup HITL approval handler for Telegram."""
+        chat_key = str(chat_id).strip()
+        prompt_state: Dict[str, Any] = {"message_id": None, "ui_resolved": False}
+
+        async def _send_prompt(
+            pending: PendingApproval,
+            tool_args: Dict[str, Any],
+            risk_info: Dict[str, Any],
+        ) -> None:
+            self._approval_prompt_states[(chat_key, pending.nonce)] = prompt_state
+            allow_data = f"hitl:allow:{pending.nonce}"
+            deny_data = f"hitl:deny:{pending.nonce}"
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("✅ Approve", callback_data=allow_data),
+                        InlineKeyboardButton("❌ Deny", callback_data=deny_data),
+                    ]
+                ]
+            )
+            preview = self.format_approval_preview(
+                pending.tool_name, tool_args, risk_info, max_chars=600
+            )
+            risk_level = str(
+                (risk_info or {}).get("risk_level") or (risk_info or {}).get("level") or "high"
+            ).upper()
+            reason = str((risk_info or {}).get("reason") or "Interactive approval required.")
+            prompt_text = (
+                f"🔐 Approval Required ({pending.nonce})\n"
+                f"Tool: {pending.tool_name}\n"
+                f"Risk: {risk_level} — {reason}\n"
+                f"Args: {preview}\n\n"
+                f"Tap a button below or reply:\n"
+                f"/approve {pending.nonce}  |  /deny {pending.nonce}\n"
+                f"(Expires in {int(round(self.approval_timeout_seconds))}s)"
+            )
+            if len(prompt_text) > self.MAX_MESSAGE_LENGTH:
+                prompt_text = prompt_text[: self.MAX_MESSAGE_LENGTH - 3] + "..."
+
+            sent = await bot.send_message(
+                chat_id=chat_id,
+                text=prompt_text,
+                reply_markup=keyboard,
+            )
+            prompt_state["message_id"] = getattr(sent, "message_id", None)
+
+        async def _on_resolve(pending: PendingApproval, approved: Optional[bool]) -> None:
+            self._approval_prompt_states.pop((chat_key, pending.nonce), None)
+            msg_id = prompt_state.get("message_id")
+            if msg_id is None or prompt_state.get("ui_resolved"):
+                return
+            prompt_state["ui_resolved"] = True
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    reply_markup=None,
+                )
+            except Exception as exc:
+                logger.debug("Telegram approval keyboard cleanup skipped: %s", exc)
+            del approved
+
+        return self.build_approval_handler(
+            chat_id=chat_id,
+            requester_id=requester_id,
+            send_prompt=_send_prompt,
+            on_resolve=_on_resolve,
+        )
+
+    async def handle_approval_callback(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Handles inline keyboard [Approve] / [Deny] callbacks for HITL tool approvals."""
+        del context
+        query = getattr(update, "callback_query", None)
+        if not query or not getattr(query, "from_user", None) or not getattr(update, "effective_chat", None):
+            if query:
+                try:
+                    await query.answer("Unable to verify chat context.", show_alert=True)
+                except Exception:
+                    pass
+            return
+
+        user_id = str(query.from_user.id)
+        chat_id = update.effective_chat.id
+
+        if not self.security_manager.is_user_authorized("telegram", user_id):
+            await query.answer("🔒 Access denied.", show_alert=True)
+            return
+
+        data = str(getattr(query, "data", "") or "")
+        match = re.match(r"^hitl:(allow|deny):([A-Za-z0-9]+)$", data)
+        if not match:
+            await query.answer("Invalid approval action.", show_alert=True)
+            return
+
+        action = match.group(1).lower()
+        code = match.group(2).upper()
+        approved = action == "allow"
+
+        res = self._approval_coordinator.resolve(
+            platform="telegram",
+            chat_id=chat_id,
+            nonce=code,
+            actor_id=user_id,
+            approved=approved,
+        )
+
+        if res.status in ("approved", "denied"):
+            state = self._approval_prompt_states.get((str(chat_id).strip(), code))
+            if state is not None:
+                state["ui_resolved"] = True
+            label = "✅ Approved" if res.status == "approved" else "❌ Denied"
+            try:
+                await query.answer(f"{label}.")
+            except Exception:
+                pass
+            actor_name = getattr(query.from_user, "first_name", None) or user_id
+            try:
+                await query.edit_message_text(
+                    text=f"{label} ({code}) by {actor_name}.",
+                    reply_markup=None,
+                )
+            except Exception:
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+            return
+
+        if res.status == "forbidden":
+            await query.answer(
+                "⛔ Only the original requester can approve or deny this action.",
+                show_alert=True,
+            )
+            return
+
+        await query.answer("⚠️ Approval request expired or already resolved.", show_alert=True)
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+    async def _handle_approval_command(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        *,
+        approved: bool,
+    ) -> None:
+        if not update.effective_user or not update.effective_chat:
+            return
+
+        user_id = str(update.effective_user.id)
+        chat_id = update.effective_chat.id
+
+        if not self.security_manager.is_user_authorized("telegram", user_id):
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="🔒 Access denied. Authenticate using `/pair <CODE>`.",
+                parse_mode=telegram.constants.ParseMode.MARKDOWN,
+            )
+            return
+
+        args = context.args or []
+        verb = "/approve" if approved else "/deny"
+        if not args or not str(args[0]).strip():
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"Usage: {verb} <CODE>",
+            )
+            return
+
+        code = str(args[0]).strip().upper()
+        res = self._approval_coordinator.resolve(
+            platform="telegram",
+            chat_id=chat_id,
+            nonce=code,
+            actor_id=user_id,
+            approved=approved,
+        )
+
+        if res.status == "approved":
+            await context.bot.send_message(chat_id=chat_id, text=f"✅ Approved action ({code}).")
+        elif res.status == "denied":
+            await context.bot.send_message(chat_id=chat_id, text=f"❌ Denied action ({code}).")
+        elif res.status == "forbidden":
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="⛔ Only the original requester can approve or deny this action.",
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"⚠️ Approval request '{code}' expired or was not found.",
+            )
+
+    async def handle_approve_command(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Handles /approve <CODE> command for HITL tool approval."""
+        await self._handle_approval_command(update, context, approved=True)
+
+    async def handle_deny_command(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Handles /deny <CODE> command for HITL tool denial."""
+        await self._handle_approval_command(update, context, approved=False)
 
     async def handle_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handles incoming text messages from users."""
@@ -273,11 +499,14 @@ class TelegramAdapter(BaseAdapter):
                 chat_id=chat_id,
                 text=(
                     "🔒 **Access Denied**\n\n"
-                    "You are not authorized to use this Makima instance.\n"
+                    "You are not authorized to use this NEURIX AI instance.\n"
                     "Authenticate using `/pair <CODE>`."
                 ),
                 parse_mode=telegram.constants.ParseMode.MARKDOWN,
             )
+            return
+
+        if not raw_text.strip():
             return
 
         # Send typing status
@@ -286,11 +515,17 @@ class TelegramAdapter(BaseAdapter):
         except Exception as e:
             logger.debug(f"Failed to send typing indicator: {e}")
 
-        # Process query through HermesAgentEngine
+        # Process query through HermesAgentEngine with request-scoped HITL approval handler
+        approval_handler = self._build_approval_handler(
+            bot=context.bot,
+            chat_id=chat_id,
+            requester_id=user_id,
+        )
         response_text = await self.process_user_query(
             user_id=user_id,
             query=raw_text,
             user_display_name=update.effective_user.first_name,
+            approval_handler=approval_handler,
         )
 
         # Split into compliant chunks
@@ -412,18 +647,19 @@ class TelegramAdapter(BaseAdapter):
         logger.info("Telegram adapter started successfully.")
 
     async def stop(self) -> None:
-        """Gracefully shuts down polling and bot application."""
-        if not self._is_connected or not self._app:
-            return
-
+        """Gracefully shuts down pending approvals, polling, bot application, and background tasks."""
         logger.info("Stopping Telegram adapter...")
+        self._approval_coordinator.cancel_all(platform="telegram")
         try:
-            if self._app.updater and self._app.updater.running:
-                await self._app.updater.stop()
-            if self._app.running:
-                await self._app.stop()
-            await self._app.shutdown()
+            if self._app is not None:
+                if getattr(self._app, "updater", None) and self._app.updater.running:
+                    await self._app.updater.stop()
+                if getattr(self._app, "running", False):
+                    await self._app.stop()
+                await self._app.shutdown()
         finally:
+            await self.drain_background_tasks()
+            self._approval_prompt_states.clear()
             self._is_connected = False
         logger.info("Telegram adapter stopped.")
 

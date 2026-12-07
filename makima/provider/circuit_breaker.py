@@ -120,19 +120,40 @@ class CircuitBreaker:
                 self._state = CircuitState.CLOSED
                 self._last_state_change = time.monotonic()
 
+    @staticmethod
+    def _is_permanent_endpoint_failure(error: Optional[Exception]) -> bool:
+        """Return True for non-transient 404/exhausted-quota errors that should fast-trip."""
+        if error is None:
+            return False
+        msg = str(error).lower()
+        return any(
+            token in msg
+            for token in (
+                "model_not_found",
+                "model not exist",
+                "free quota has been exhausted",
+            )
+        )
+
     async def record_failure(self, error: Optional[Exception] = None) -> None:
         """
         Records an execution failure (e.g. HTTP 429, 503, Timeout).
-        Trips breaker to OPEN when failure threshold is reached.
+        Trips breaker to OPEN when failure threshold is reached (or immediately on
+        non-transient missing-model / exhausted-quota errors).
         """
         async with self._get_lock():
             self._consecutive_failures += 1
             self._half_open_in_flight = False
             now = time.monotonic()
+            permanent_dead = self._is_permanent_endpoint_failure(error)
 
-            if self._state == CircuitState.HALF_OPEN or self._consecutive_failures >= self.max_failures:
+            if (
+                permanent_dead
+                or self._state == CircuitState.HALF_OPEN
+                or self._consecutive_failures >= self.max_failures
+            ):
                 self._state = CircuitState.OPEN
-                cooldown = self._calculate_cooldown()
+                cooldown = max(self._calculate_cooldown(), 300.0) if permanent_dead else self._calculate_cooldown()
                 self._cooldown_expiry = now + cooldown
                 self._last_state_change = now
 

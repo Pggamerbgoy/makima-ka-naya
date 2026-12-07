@@ -13,20 +13,29 @@ import { useRuns } from '../../state/runs';
 import { useSessions } from '../../state/sessions';
 import { useSettings } from '../../state/settings';
 import { useUi } from '../../state/ui';
+import { useVoice } from '../../state/voice';
 import { ErrorState } from '../../components/ErrorState';
 import { toast } from '../../components/toast';
 import { Skeleton } from '../../components/Skeleton';
 import { ChatStatusBanners } from './ChatStatusBanners';
 import {
   buildUserMessageFrame,
+  getDefaultVariantIndex,
+  nextVariantIdForSiblings,
   shouldAutoTitleSession,
   titleFromFirstMessage,
   toAssistantSessionMessage,
   toTerminalNoticeMessage,
 } from './chatHelpers';
-import { Composer, type ComposerSendRequest } from './Composer';
+import { Composer, type ComposerOptionsSnapshot, type ComposerSendRequest } from './Composer';
 import { EmptyChat } from './EmptyChat';
 import { MessageList } from './MessageList';
+
+interface PendingRegenMeta {
+  parentMessageId: string;
+  replaceMessageId?: string;
+  variantId: string;
+}
 
 export function ChatView() {
   const activeSessionId = useUi((s) => s.activeSessionId);
@@ -34,6 +43,8 @@ export function ChatView() {
   const { createSession, loadSessions } = useSessions();
   const activeTaskId = useRuns((s) => s.activeTaskId);
   const activeRun = useRuns((s) => (s.activeTaskId ? s.runs[s.activeTaskId] : null));
+  const voiceTurnSeq = useVoice((s) => s.lastTurnCompletedSeq);
+  const voiceSessionId = useVoice((s) => s.sessionId);
 
   const [messages, setMessages] = useState<SessionMessage[]>([]);
   const [loading, setLoading] = useState(false);
@@ -43,6 +54,12 @@ export function ChatView() {
   const skipNextFetchForSessionRef = useRef<string | null>(null);
   const activeTaskIdRef = useRef<string | null>(activeTaskId);
   activeTaskIdRef.current = activeTaskId;
+  const pendingRegenByTaskRef = useRef<Map<string, PendingRegenMeta>>(new Map());
+  const composerOptionsRef = useRef<ComposerOptionsSnapshot>({
+    taskMode: 'fast_chat',
+    thinkingMode: useSettings.getState().settings.thinking_mode,
+    backend: useSettings.getState().settings.active_backend || undefined,
+  });
 
   useEffect(() => {
     connection.connect(useSettings.getState().settings.ws_url || undefined);
@@ -84,6 +101,17 @@ export function ChatView() {
     };
   }, [activeSessionId]);
 
+  useEffect(() => {
+    if (
+      voiceTurnSeq > 0 &&
+      activeSessionId &&
+      voiceSessionId === activeSessionId &&
+      !activeTaskIdRef.current
+    ) {
+      void fetchSessionMessages(activeSessionId);
+    }
+  }, [voiceTurnSeq, voiceSessionId, activeSessionId]);
+
   async function fetchSessionMessages(sessionId: string): Promise<SessionMessage[] | null> {
     const requestId = ++historyRequestId.current;
     setLoading(true);
@@ -93,7 +121,9 @@ export function ChatView() {
       if (requestId !== historyRequestId.current) return null;
       const msgs = session.messages || [];
       setMessages(msgs);
-      const detected = msgs.flatMap((m) => detectArtifacts(m.content, { messageId: m.id, sessionId }));
+      const detected = msgs
+        .filter((m) => m.metadata?.superseded !== true)
+        .flatMap((m) => detectArtifacts(m.content, { messageId: m.id, sessionId }));
       if (detected.length > 0) useArtifacts.getState().addArtifacts(detected);
       setLoading(false);
       return msgs;
@@ -109,26 +139,87 @@ export function ChatView() {
     if (!activeRun || (!activeRun.finalMessage && !activeRun.error && !activeRun.cancelled)) return;
     const runSessionId = activeRun.sessionId;
     const finalMsg = activeRun.finalMessage;
+    const regenMeta = pendingRegenByTaskRef.current.get(activeRun.taskId);
+    pendingRegenByTaskRef.current.delete(activeRun.taskId);
     useRuns.getState().setActiveTaskId(null);
     if (!activeSessionId || runSessionId !== activeSessionId) return;
 
     if (finalMsg) {
-      const assistantMessage = toAssistantSessionMessage(finalMsg);
+      const baseAssistant = toAssistantSessionMessage(finalMsg);
+      const resolvedParentId = baseAssistant.parent_message_id ?? regenMeta?.parentMessageId ?? null;
+      const resolvedVariantId = baseAssistant.variant_id ?? regenMeta?.variantId ?? null;
+      const assistantMessage: SessionMessage = {
+        ...baseAssistant,
+        parent_message_id: resolvedParentId,
+        variant_id: resolvedVariantId,
+      };
       const explicitArtifacts = finalMsg.artifacts || [];
       const detected = detectArtifacts(finalMsg.content, {
         messageId: assistantMessage.id,
         sessionId: activeSessionId,
       });
       useArtifacts.getState().addArtifacts([...explicitArtifacts, ...detected]);
-      setMessages((prev) => [...prev, assistantMessage]);
+
+      setMessages((prev) => {
+        if (!regenMeta && !resolvedParentId) {
+          return [...prev, assistantMessage];
+        }
+        const isSibling = (m: SessionMessage): boolean =>
+          m.role === 'assistant' &&
+          ((resolvedParentId !== null && m.parent_message_id === resolvedParentId) ||
+            (regenMeta?.replaceMessageId !== undefined && m.id === regenMeta.replaceMessageId));
+
+        const hasExistingSibling = prev.some(isSibling);
+        if (!regenMeta && !hasExistingSibling) {
+          return [...prev, assistantMessage];
+        }
+
+        const updated = prev.map((m) =>
+          isSibling(m)
+            ? {
+                ...m,
+                parent_message_id: resolvedParentId ?? m.parent_message_id ?? null,
+                metadata: { ...m.metadata, superseded: true },
+              }
+            : m,
+        );
+
+        let insertAt = -1;
+        for (let i = updated.length - 1; i >= 0; i--) {
+          const item = updated[i];
+          if (item && isSibling(item)) {
+            insertAt = i + 1;
+            break;
+          }
+        }
+        if (insertAt < 0 && resolvedParentId) {
+          const parentIdx = updated.findIndex((m) => m.id === resolvedParentId);
+          if (parentIdx >= 0) {
+            insertAt = parentIdx + 1;
+          }
+        }
+        if (insertAt >= 0 && insertAt < updated.length) {
+          return [...updated.slice(0, insertAt), assistantMessage, ...updated.slice(insertAt)];
+        }
+        return [...updated, assistantMessage];
+      });
+
+      useVoice.getState().speakIfReadAloud(finalMsg.content);
       void loadSessions();
       return;
     }
-    setMessages((prev) => [...prev, toTerminalNoticeMessage(activeRun)]);
+    setMessages((prev) => [
+      ...prev,
+      toTerminalNoticeMessage(activeRun, {
+        parentMessageId: regenMeta?.parentMessageId ?? activeRun.parentMessageId,
+        replaceMessageId: regenMeta?.replaceMessageId,
+      }),
+    ]);
   }, [
     activeRun?.cancelled,
     activeRun?.error,
     activeRun?.finalMessage,
+    activeRun?.parentMessageId,
     activeRun?.sessionId,
     activeRun?.taskId,
     activeSessionId,
@@ -186,27 +277,115 @@ export function ChatView() {
     return true;
   }
 
-  function handleRegenerate(lastAssistant: SessionMessage) {
-    if (!activeSessionId) return;
-    const msgIndex = messages.findIndex((m) => m.id === lastAssistant.id);
-    const prevUser = messages.slice(0, msgIndex).reverse().find((m) => m.role === 'user');
+  function handleRegenerate(target: SessionMessage) {
+    if (!activeSessionId || activeTaskId) return;
+    const msgIndex = messages.findIndex((m) => m.id === target.id);
+    if (msgIndex < 0 && !target.parent_message_id) return;
+
+    let prevUser: SessionMessage | undefined;
+    if (target.parent_message_id) {
+      prevUser = messages.find((m) => m.role === 'user' && m.id === target.parent_message_id);
+    }
+    if (!prevUser) {
+      const searchEnd = msgIndex >= 0 ? msgIndex : messages.length;
+      for (let i = searchEnd - 1; i >= 0; i--) {
+        const candidate = messages[i];
+        if (candidate?.role === 'user') {
+          prevUser = candidate;
+          break;
+        }
+      }
+    }
     if (!prevUser) return;
+
+    const parentMessageId = prevUser.id;
+    let replaceMessageId: string | undefined;
+    if (target.role === 'assistant') {
+      replaceMessageId = target.id;
+    } else if (target.role === 'system') {
+      const explicitReplaceId =
+        typeof target.metadata?.replace_message_id === 'string' &&
+        target.metadata.replace_message_id
+          ? target.metadata.replace_message_id
+          : undefined;
+      if (explicitReplaceId) {
+        replaceMessageId = explicitReplaceId;
+      } else {
+        const matchingSiblings = messages.filter(
+          (m) => m.role === 'assistant' && m.parent_message_id === parentMessageId,
+        );
+        if (matchingSiblings.length > 0) {
+          replaceMessageId = matchingSiblings[getDefaultVariantIndex(matchingSiblings)]?.id;
+        } else {
+          const prevUserIdx = messages.findIndex((m) => m.id === parentMessageId);
+          const nextUserIdx =
+            prevUserIdx >= 0
+              ? messages.findIndex((m, idx) => idx > prevUserIdx && m.role === 'user')
+              : -1;
+          const endIdx =
+            nextUserIdx >= 0
+              ? Math.min(nextUserIdx, msgIndex >= 0 ? msgIndex : messages.length)
+              : msgIndex >= 0
+                ? msgIndex
+                : messages.length;
+          for (let i = endIdx - 1; i > prevUserIdx; i--) {
+            const candidate = messages[i];
+            if (candidate?.role === 'assistant') {
+              replaceMessageId = candidate.id;
+              break;
+            }
+          }
+        }
+      }
+      if (!replaceMessageId) {
+        const terminalMatch = /^run-(.+)-terminal$/.exec(target.id);
+        if (terminalMatch?.[1]) {
+          replaceMessageId = `assistant_${terminalMatch[1]}`;
+        }
+      }
+    }
+
+    const siblings = messages.filter(
+      (m) =>
+        m.role === 'assistant' &&
+        (m.parent_message_id === parentMessageId ||
+          (replaceMessageId !== undefined && m.id === replaceMessageId)),
+    );
+    const variantId = nextVariantIdForSiblings(siblings);
 
     const taskId = newId();
     const settings = useSettings.getState().settings;
+    const activeOpts = composerOptionsRef.current;
     const accepted = connection.sendFrame(
       buildUserMessageFrame({
         taskId,
         messageId: newId(),
         sessionId: activeSessionId,
-        req: { content: prevUser.content, taskMode: 'fast_chat', thinkingMode: settings.thinking_mode },
+        req: {
+          content: prevUser.content,
+          taskMode: activeOpts.taskMode,
+          thinkingMode: activeOpts.thinkingMode,
+          backend: activeOpts.backend,
+        },
         settings,
         operation: 'regenerate',
+        parentMessageId,
+        replaceMessageId,
+        variantId,
       }),
     );
     if (!accepted) {
       toast.error('Message queue is full. Reconnect before regenerating this response.');
       return;
+    }
+
+    pendingRegenByTaskRef.current.set(taskId, {
+      parentMessageId,
+      replaceMessageId,
+      variantId,
+    });
+    if (target.role === 'system') {
+      setMessages((prev) => prev.filter((m) => m.id !== target.id));
     }
     useRuns.getState().setActiveTaskId(taskId, activeSessionId);
   }
@@ -243,7 +422,12 @@ export function ChatView() {
         <div className="flex-1 min-h-0 overflow-y-auto">
           <EmptyChat
             onSelectPrompt={(p) =>
-              void handleComposerSend({ content: p, taskMode: 'fast_chat', thinkingMode: 'auto' })
+              void handleComposerSend({
+                content: p,
+                taskMode: composerOptionsRef.current.taskMode,
+                thinkingMode: composerOptionsRef.current.thinkingMode,
+                backend: composerOptionsRef.current.backend,
+              })
             }
           />
         </div>
@@ -255,7 +439,12 @@ export function ChatView() {
           activeRun={activeRun}
           onRefreshRun={() => activeSessionId && void fetchSessionMessages(activeSessionId)}
           onSelectSuggestion={(sug) =>
-            void handleComposerSend({ content: sug, taskMode: 'fast_chat', thinkingMode: 'auto' })
+            void handleComposerSend({
+              content: sug,
+              taskMode: composerOptionsRef.current.taskMode,
+              thinkingMode: composerOptionsRef.current.thinkingMode,
+              backend: composerOptionsRef.current.backend,
+            })
           }
           onRegenerate={handleRegenerate}
         />
@@ -265,6 +454,9 @@ export function ChatView() {
         sessionId={activeSessionId}
         onOptimisticSend={handleOptimisticSend}
         onSend={handleComposerSend}
+        onOptionsChange={(opts) => {
+          composerOptionsRef.current = opts;
+        }}
       />
     </div>
   );

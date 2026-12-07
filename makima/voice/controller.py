@@ -143,7 +143,7 @@ class LiveVoiceController:
         voice_registry.register(
             run_background_task,
             name="run_background_task",
-            description="Run a multi-step request with Makima's assistant engine while voice remains responsive.",
+            description="Run a multi-step request with NEURIX AI's assistant engine while voice remains responsive.",
             tags=["assistant", "background"], requires_approval=False,
         )
         system_instruction = (

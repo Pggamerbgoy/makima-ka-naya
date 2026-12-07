@@ -2,10 +2,11 @@
  * MessageList — scrollable conversation stream with auto-scroll stickiness, >200-message windowing, and polite live region.
  * Spec: UI_SPEC.md 5.2, 9, 10.
  */
-import { type UIEvent, useEffect, useRef, useState } from 'react';
+import { type UIEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown } from 'lucide-react';
 import type { SessionMessage } from '../../protocol/types';
 import type { RunState } from '../../state/runs';
+import { groupMessageVariants } from './chatHelpers';
 import { Message } from './Message';
 import { RunIndicator } from './RunIndicator';
 import { Button } from '../../components/Button';
@@ -34,9 +35,12 @@ export function MessageList({
   const [visibleCount, setVisibleCount] = useState(INITIAL_WINDOW);
   const isNearBottomRef = useRef(true);
 
-  const isWindowed = messages.length > WINDOW_THRESHOLD;
-  const startIndex = isWindowed ? Math.max(0, messages.length - visibleCount) : 0;
-  const visibleMessages = isWindowed ? messages.slice(startIndex) : messages;
+  const groupedItems = useMemo(() => groupMessageVariants(messages), [messages]);
+  const isRunning = Boolean(activeRun && !activeRun.finalMessage && !activeRun.error && !activeRun.cancelled);
+
+  const isWindowed = groupedItems.length > WINDOW_THRESHOLD;
+  const startIndex = isWindowed ? Math.max(0, groupedItems.length - visibleCount) : 0;
+  const visibleGroups = isWindowed ? groupedItems.slice(startIndex) : groupedItems;
 
   function handleScroll(e: UIEvent<HTMLDivElement>) {
     const el = e.currentTarget;
@@ -61,7 +65,7 @@ export function MessageList({
     if (isNearBottomRef.current) {
       scrollToBottom('smooth');
     }
-  }, [messages.length, activeRun?.statusStage, activeRun?.delta]);
+  }, [groupedItems.length, activeRun?.statusStage, activeRun?.delta]);
 
   return (
     <div className="relative flex-1 min-h-0">
@@ -86,18 +90,20 @@ export function MessageList({
           </div>
         )}
 
-        {visibleMessages.map((msg, idx) => {
+        {visibleGroups.map((group, idx) => {
           const globalIndex = startIndex + idx;
           const isLastAssistant =
-            msg.role === 'assistant' &&
-            (globalIndex === messages.length - 1 ||
-              messages.slice(globalIndex + 1).every((m) => m.role !== 'assistant'));
+            group.message.role === 'assistant' &&
+            (globalIndex === groupedItems.length - 1 ||
+              groupedItems.slice(globalIndex + 1).every((g) => g.message.role !== 'assistant'));
 
           return (
             <Message
-              key={msg.id}
-              message={msg}
+              key={group.key}
+              message={group.message}
+              variants={group.variants}
               isLastAssistant={isLastAssistant}
+              isRunning={isRunning}
               onSelectSuggestion={onSelectSuggestion}
               onRegenerate={onRegenerate}
             />

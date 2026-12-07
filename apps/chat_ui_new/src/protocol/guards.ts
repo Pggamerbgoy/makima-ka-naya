@@ -2,7 +2,7 @@
  * Narrow runtime type guards for WebSocket and REST payloads at the system boundary.
  * Spec: UI_SPEC.md section 8, AGENTS.md R1.
  */
-import type { ServerEvent } from './events';
+import type { ServerEvent, VoiceServerEvent } from './events';
 import type { Artifact, ArtifactKind, ExecutionStep } from './types';
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -165,6 +165,7 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
         message: raw.message,
         steps: asExecutionSteps(raw.steps),
         message_id: optStr(raw, 'message_id'),
+        parent_message_id: optStr(raw, 'parent_message_id'),
       };
 
     case 'task_cancelled':
@@ -173,6 +174,7 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
         type: 'task_cancelled',
         reason: optStr(raw, 'reason'),
         steps: asExecutionSteps(raw.steps),
+        parent_message_id: optStr(raw, 'parent_message_id'),
       };
 
     case 'chunk':
@@ -197,6 +199,125 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
         ...base,
         type: 'artifact_error',
         message: raw.message,
+      };
+
+    default:
+      return null;
+  }
+}
+
+/**
+ * Validate and narrow an untrusted parsed JSON WebSocket payload from /ws/voice.
+ * Returns null for malformed payloads or unrecognized event types.
+ */
+export function parseVoiceServerEvent(raw: unknown): VoiceServerEvent | null {
+  if (!isRecord(raw) || typeof raw.type !== 'string') {
+    return null;
+  }
+
+  const base = {
+    session_id: optStr(raw, 'session_id'),
+  };
+
+  switch (raw.type) {
+    case 'voice_ready':
+      if (typeof raw.model !== 'string') return null;
+      return {
+        ...base,
+        type: 'voice_ready',
+        model: raw.model,
+        voice_name: optStr(raw, 'voice_name'),
+        already_active: optBool(raw, 'already_active'),
+        resumed: optBool(raw, 'resumed'),
+      };
+
+    case 'voice_stopped':
+      return { ...base, type: 'voice_stopped' };
+
+    case 'voice_pong':
+      return { ...base, type: 'voice_pong' };
+
+    case 'voice_reconnecting':
+      return {
+        ...base,
+        type: 'voice_reconnecting',
+        attempt: optNum(raw, 'attempt') ?? 1,
+      };
+
+    case 'voice_error':
+      if (typeof raw.message !== 'string') return null;
+      return {
+        ...base,
+        type: 'voice_error',
+        message: raw.message,
+      };
+
+    case 'text':
+      return {
+        ...base,
+        type: 'text',
+        text: optStr(raw, 'text'),
+      };
+
+    case 'transcription':
+      if (typeof raw.role !== 'string' || typeof raw.text !== 'string') return null;
+      return {
+        ...base,
+        type: 'transcription',
+        role: raw.role,
+        text: raw.text,
+        finished: optBool(raw, 'finished'),
+      };
+
+    case 'turn_complete':
+      return { ...base, type: 'turn_complete' };
+
+    case 'interrupted':
+      return { ...base, type: 'interrupted' };
+
+    case 'session_resumption_update':
+      return {
+        ...base,
+        type: 'session_resumption_update',
+        resumable: optBool(raw, 'resumable') ?? false,
+      };
+
+    case 'tool_call':
+      if (typeof raw.name !== 'string') return null;
+      return {
+        ...base,
+        type: 'tool_call',
+        name: raw.name,
+        args: isRecord(raw.args) ? raw.args : {},
+        call_id: optStr(raw, 'call_id'),
+      };
+
+    case 'tool_result':
+      if (typeof raw.name !== 'string' || typeof raw.call_id !== 'string') return null;
+      return {
+        ...base,
+        type: 'tool_result',
+        name: raw.name,
+        call_id: raw.call_id,
+        result: raw.result,
+      };
+
+    case 'tool_call_cancellation':
+      return {
+        ...base,
+        type: 'tool_call_cancellation',
+        call_ids: asStringArray(raw.call_ids) ?? [],
+      };
+
+    case 'background_task_result':
+      if (typeof raw.task_id !== 'string' || typeof raw.status !== 'string') return null;
+      return {
+        ...base,
+        type: 'background_task_result',
+        task_id: raw.task_id,
+        status: raw.status,
+        result: raw.result,
+        message: optStr(raw, 'message'),
       };
 
     default:

@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Set
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from makima.api.ws import validate_ws_security
+from makima.runtime import load_session_messages
 from makima.voice.gemini_live import DEFAULT_LIVE_MODEL, GeminiLiveSession
 from makima.tools.registry import get_registry
 from makima.tools.selection import ToolExecutionGateway
@@ -131,13 +132,13 @@ async def voice_bridge(websocket: WebSocket) -> None:
     voice_registry.register(
         discover_voice_capabilities,
         name="discover_tools",
-        description="Find Makima capabilities for a request. Use run_background_task to perform broader work.",
+        description="Find NEURIX AI capabilities for a request. Use run_background_task to perform broader work.",
         tags=["meta", "discovery", "tools"], read_only=True, parallel_safe=True,
     )
     voice_registry.register(
         run_background_task,
         name="run_background_task",
-        description="Run a multi-step request with Makima's full assistant engine while this voice session stays responsive.",
+        description="Run a multi-step request with NEURIX AI's full assistant engine while this voice session stays responsive.",
         tags=["assistant", "background"], requires_approval=False, parallel_safe=False,
     )
     voice_execution_gateway = ToolExecutionGateway(
@@ -149,6 +150,11 @@ async def voice_bridge(websocket: WebSocket) -> None:
             transcript_parts["user"].clear()
             transcript_parts["assistant"].clear()
             return
+        session_store = getattr(websocket.app.state, "session_store", None)
+        sync_to_store = (
+            session_store is not None
+            and session_store.get_session(session_id) is not None
+        )
         for role in ("user", "assistant"):
             text = " ".join(part.strip() for part in transcript_parts[role] if part.strip()).strip()
             transcript_parts[role].clear()
@@ -158,6 +164,17 @@ async def voice_bridge(websocket: WebSocket) -> None:
                 session_id=session_id, role=role, content=text,
                 metadata={"channel": "voice", "source": "gemini_live_transcription"},
             )
+            if sync_to_store:
+                try:
+                    session_store.add_message(
+                        session_id,
+                        f"voice_{role}_{uuid.uuid4().hex[:10]}",
+                        role,
+                        text,
+                        metadata={"channel": "voice", "source": "gemini_live_transcription"},
+                    )
+                except Exception as exc:
+                    logger.debug("Voice SessionStore mirror skipped: %s", exc)
         if hasattr(engine, "_schedule_memory_consolidation"):
             engine._schedule_memory_consolidation(session_id)
 
@@ -240,9 +257,26 @@ async def voice_bridge(websocket: WebSocket) -> None:
                 if session and session.is_active:
                     await send_json({"type": "voice_ready", "model": session.model, "already_active": True})
                     continue
+                requested_session_id = str(payload.get("session_id") or "").strip()[:160]
+                if requested_session_id:
+                    session_id = requested_session_id
                 ui_cfg = getattr(websocket.app.state, "ui_settings", {}) or {}
                 requested_model = str(payload.get("model") or ui_cfg.get("voice_model") or DEFAULT_LIVE_MODEL)
                 requested_voice = str(payload.get("voice_name") or ui_cfg.get("voice_name") or "Aoede")
+                memory_ctx = await engine._build_memory_context("", session_id) if engine is not None else ""
+                recent_ctx = ""
+                if requested_session_id and engine is not None and getattr(engine, "episodic_memory", None) is not None:
+                    try:
+                        recent_msgs = await load_session_messages(engine, session_id, limit=12)
+                        lines = [
+                            f"{m.role.upper()}: {(m.content or '').strip()[:300]}"
+                            for m in recent_msgs
+                            if m.role in ("user", "assistant") and (m.content or "").strip()
+                        ]
+                        if lines:
+                            recent_ctx = "<recent_conversation>\n" + "\n".join(lines[-8:])[:2000] + "\n</recent_conversation>"
+                    except Exception as exc:
+                        logger.debug("Voice recent history preload skipped: %s", exc)
                 session = GeminiLiveSession(
                     model=requested_model,
                     voice_name=requested_voice,
@@ -250,7 +284,8 @@ async def voice_bridge(websocket: WebSocket) -> None:
                     voice_tool_names=voice_tool_names,
                     system_instruction=(
                         f"{getattr(engine, 'DEFAULT_SYSTEM_PROMPT', '')}\n\n"
-                        f"{await engine._build_memory_context('', session_id) if engine is not None else ''}\n\n"
+                        f"{memory_ctx}\n\n"
+                        f"{recent_ctx}\n\n"
                         "You are speaking aloud. Keep spoken responses concise and natural; do not use markdown. "
                         "For multi-step work, start run_background_task and continue the conversation while it runs."
                     ),

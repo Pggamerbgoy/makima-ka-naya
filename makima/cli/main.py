@@ -12,8 +12,9 @@ import logging
 import os
 import platform
 import sys
+import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import psutil
 from rich import box
@@ -29,7 +30,7 @@ from makima.core.engine import HermesAgentEngine
 from makima.gateway.daemon import GatewayDaemon
 from makima.memory import EpisodicMemory, StateMemory
 from makima.provider.adapters.base import Message, ProviderResponse
-from makima.runtime import build_engine, build_registry
+from makima.runtime import build_engine, build_registry, filter_poisoned_history, load_session_messages
 from makima.tools.registry import Tool, ToolRegistry, get_registry
 
 logger = logging.getLogger("makima.cli")
@@ -58,7 +59,7 @@ def render_tools_table(
     """Renders registered tools in a structured, beautifully styled Rich Table."""
     title_suffix = f" (Filter: tag='{escape(filter_tag)}')" if filter_tag else ""
     table = Table(
-        title=f"[bold cyan]Makima Registered Tools{title_suffix}[/bold cyan]",
+        title=f"[bold cyan]NEURIX AI Registered Tools{title_suffix}[/bold cyan]",
         box=box.ROUNDED,
         header_style="bold magenta",
         show_lines=True,
@@ -369,12 +370,12 @@ def gateway_run_command(
 
     console.print(
         Panel(
-            f"[bold green]Starting Makima Gateway Daemon[/bold green]\n\n"
+            f"[bold green]Starting NEURIX AI Gateway Daemon[/bold green]\n\n"
             f"[bold cyan]Active Adapters:[/bold cyan] {adapters_display}\n"
             f"[bold cyan]Security Pairing Code:[/bold cyan] {'Enabled' if d.security.pairing_code_enabled else 'Disabled'}\n"
             f"[bold cyan]Allow All Users:[/bold cyan] {'Yes' if d.security.allow_all_users else 'No (Restricted to allowlist/pairing)'}\n\n"
             f"[dim]Press [bold yellow]Ctrl+C[/bold yellow] to stop the daemon gracefully.[/dim]",
-            title="[bold cyan]Makima Gateway Supervisor[/bold cyan]",
+            title="[bold cyan]NEURIX AI Gateway Supervisor[/bold cyan]",
             box=box.ROUNDED,
             border_style="green",
         )
@@ -398,7 +399,7 @@ def gateway_run_command(
 def print_repl_help(console: Console) -> None:
     """Prints help for REPL commands."""
     help_table = Table(
-        title="[bold cyan]Makima REPL Commands[/bold cyan]",
+        title="[bold cyan]NEURIX AI REPL Commands[/bold cyan]",
         box=box.SIMPLE,
         header_style="bold magenta",
     )
@@ -426,13 +427,14 @@ async def execute_agent_turn(
     use_markdown: bool = True,
     max_turns: Optional[int] = None,
     preferred_backend: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> bool:
     """
     Executes a single turn of the HermesAgentEngine, dynamically updating a Rich spinner
     as tool calls are executed, and prints the result in a styled panel.
     Returns True if turn succeeded, False otherwise.
     """
-    with console.status("[bold cyan]Makima is thinking...[/bold cyan]", spinner="dots") as status_spinner:
+    with console.status("[bold cyan]NEURIX AI is thinking...[/bold cyan]", spinner="dots") as status_spinner:
 
         def on_turn_end(turn: int, response: ProviderResponse) -> None:
             if response.tool_calls:
@@ -469,23 +471,29 @@ async def execute_agent_turn(
                 if isinstance(registry, ToolExecutionGateway)
                 else ToolExecutionGateway(registry, approval_handler=_cli_approval_handler, approval_policy="fail_closed")
             )
-            result = await engine.run(
-                prompt=prompt,
-                messages=conversation_history if conversation_history else None,
-                tools=gateway,
-                tool_executor=gateway.execute,
-                task=task,
-                max_turns=max_turns,
-                preferred_backend=preferred_backend,
-                on_turn_end=on_turn_end,
-            )
+            run_kwargs: Dict[str, Any] = {
+                "prompt": prompt,
+                "messages": conversation_history if conversation_history else None,
+                "tools": gateway,
+                "tool_executor": gateway.execute,
+                "task": task,
+                "max_turns": max_turns,
+                "preferred_backend": preferred_backend,
+                "on_turn_end": on_turn_end,
+            }
+            if session_id:
+                run_kwargs["session_id"] = session_id
+                run_kwargs["history_preloaded"] = bool(conversation_history)
+            result = await engine.run(**run_kwargs)
+            if session_id and hasattr(engine, "flush_session_persistence"):
+                await engine.flush_session_persistence(session_id)
 
             # Update working messages history
             conversation_history.clear()
             conversation_history.extend(result.messages)
 
             # Render output
-            header = f"[bold cyan]Makima[/bold cyan] [dim]({result.model_used or 'assistant'} | {result.latency_ms:.0f}ms | {result.turn_count} turn{'s' if result.turn_count != 1 else ''})[/dim]"
+            header = f"[bold cyan]NEURIX AI[/bold cyan] [dim]({result.model_used or 'assistant'} | {result.latency_ms:.0f}ms | {result.turn_count} turn{'s' if result.turn_count != 1 else ''})[/dim]"
 
             if result.error and not result.completed:
                 console.print(
@@ -531,6 +539,42 @@ async def execute_agent_turn(
             return False
 
 
+async def _resolve_cli_session_async(args: Any, engine: Any) -> Tuple[Optional[str], List[Message]]:
+    """Resolve persistent CLI session ID and preload its history when --session or --continue is used."""
+    explicit = getattr(args, "session", None)
+    continue_flag = bool(getattr(args, "continue_session", False))
+    session_id: Optional[str] = str(explicit).strip() if explicit else None
+
+    if not session_id and continue_flag:
+        episodic = getattr(engine, "episodic_memory", None)
+        if episodic is not None and hasattr(episodic, "_get_conn"):
+            try:
+                conn = await episodic._get_conn()
+                cursor = await conn.execute(
+                    "SELECT session_id FROM conversation_turns "
+                    "WHERE session_id LIKE 'cli_%' "
+                    "ORDER BY id DESC LIMIT 1;"
+                )
+                row = await cursor.fetchone()
+                if row and row[0]:
+                    session_id = str(row[0])
+            except Exception as exc:
+                logger.debug("CLI latest session lookup skipped: %s", exc)
+        if not session_id:
+            session_id = "cli_default"
+
+    if not session_id:
+        return None, []
+
+    loaded = await load_session_messages(
+        engine=engine,
+        session_id=session_id,
+        active_task=getattr(args, "task", "fast_chat") or "fast_chat",
+        preferred_backend=getattr(args, "backend", None) or getattr(args, "preferred_backend", None),
+    )
+    return session_id, filter_poisoned_history(loaded)
+
+
 def chat_command(
     args: Any,
     console: Console,
@@ -546,6 +590,7 @@ def chat_command(
     use_markdown = not getattr(args, "no_markdown", False)
     single_message = getattr(args, "message", None)
     max_turns = getattr(args, "max_turns", None)
+    session_id, initial_history = asyncio.run(_resolve_cli_session_async(args, active_engine))
 
     # 1. Single message mode (non-interactive)
     if single_message:
@@ -554,20 +599,22 @@ def chat_command(
                 prompt=single_message,
                 engine=active_engine,
                 registry=active_registry,
-                conversation_history=[],
+                conversation_history=list(initial_history),
                 task=task,
                 console=console,
                 use_markdown=use_markdown,
                 max_turns=max_turns,
                 preferred_backend=preferred_backend,
+                session_id=session_id,
             )
         )
         return 0 if success else 1
 
     # 2. Interactive REPL session
+    session_note = f" | Session: [bold cyan]{escape(session_id)}[/bold cyan] ({len(initial_history)} msgs)" if session_id else ""
     console.print(
         Panel.fit(
-            "[bold cyan]Makima v2[/bold cyan] — Autonomous Desktop AI Assistant\n"
+            f"[bold cyan]NEURIX AI[/bold cyan] — Autonomous Desktop AI Assistant{session_note}\n"
             "[dim]Commands: [bold]:tools[/bold] (list tools) | [bold]:backend [name][/bold] (switch model) | [bold]:status[/bold] (diagnostics) | "
             "[bold]:clear[/bold] (clear) | [bold]:reset[/bold] (new topic) | [bold]:quit[/bold] (exit)[/dim]",
             title="[bold magenta]Interactive Chat REPL[/bold magenta]",
@@ -576,14 +623,14 @@ def chat_command(
         )
     )
 
-    conversation_history: List[Message] = []
+    conversation_history: List[Message] = list(initial_history)
 
     while True:
         try:
             if prompt_fn:
-                user_input = prompt_fn("[bold magenta]Makima[/bold magenta] > ")
+                user_input = prompt_fn("[bold magenta]NEURIX AI[/bold magenta] > ")
             else:
-                user_input = Prompt.ask("[bold magenta]Makima[/bold magenta] > ", console=console)
+                user_input = Prompt.ask("[bold magenta]NEURIX AI[/bold magenta] > ", console=console)
 
             if user_input is None:
                 break
@@ -628,6 +675,8 @@ def chat_command(
 
         if cmd in (":reset", ":new"):
             conversation_history.clear()
+            if session_id:
+                session_id = f"cli_{uuid.uuid4().hex[:10]}"
             console.print("[dim]Conversation history reset.[/dim]")
             continue
 
@@ -647,6 +696,7 @@ def chat_command(
                 use_markdown=use_markdown,
                 max_turns=max_turns,
                 preferred_backend=preferred_backend,
+                session_id=session_id,
             )
         )
 
@@ -661,7 +711,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Builds the primary argument parser with subcommands."""
     parser = argparse.ArgumentParser(
         prog="makima",
-        description="Makima v2 — Autonomous Desktop AI Assistant CLI",
+        description="NEURIX AI — Autonomous Desktop AI Assistant CLI",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     subparsers = parser.add_subparsers(dest="subcommand", help="Available subcommands")
@@ -671,11 +721,13 @@ def build_parser() -> argparse.ArgumentParser:
     chat_p.add_argument("--task", "-t", default="fast_chat", help="ParetoRouter task cascade (default: fast_chat)")
     chat_p.add_argument("--backend", "-b", default=None, help="Preferred model backend identifier (e.g. openrouter_free, groq, gemini)")
     chat_p.add_argument("--message", "-m", "--prompt", "-p", dest="message", default=None, help="Execute a single query and exit")
+    chat_p.add_argument("--session", "-s", default=None, help="Persistent session ID to resume and save turns")
+    chat_p.add_argument("--continue", "-c", dest="continue_session", action="store_true", help="Resume the most recent persistent CLI session")
     chat_p.add_argument("--max-turns", type=int, default=30, help="Maximum autonomous turns allowed (default: 30)")
     chat_p.add_argument("--no-markdown", action="store_true", help="Disable rich markdown formatting")
 
     # tools subcommand
-    tools_p = subparsers.add_parser("tools", help="Inspect and manage Makima tool registry")
+    tools_p = subparsers.add_parser("tools", help="Inspect and manage NEURIX AI tool registry")
     tools_sub = tools_p.add_subparsers(dest="tools_action", help="Tools action")
     tools_list_p = tools_sub.add_parser("list", help="List registered tools")
     tools_list_p.add_argument("--tag", "-t", default=None, help="Filter tools by tag")
@@ -694,7 +746,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("overlay", help="Launch the native Windows Spotlight HUD overlay")
 
     # desktop subcommand
-    desktop_p = subparsers.add_parser("desktop", help="Launch Makima as a native desktop application with UI & background server")
+    desktop_p = subparsers.add_parser("desktop", help="Launch NEURIX AI as a native desktop application with UI & background server")
     desktop_p.add_argument("--host", default=None, help="Host address for backend server (defaults to config/MAKIMA_HOST)")
     desktop_p.add_argument("--port", type=int, default=None, help="Port for backend server (defaults to config/MAKIMA_PORT)")
     desktop_p.add_argument("--debug", action="store_true", help="Enable verbose server logging")

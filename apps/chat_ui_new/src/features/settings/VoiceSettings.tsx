@@ -181,6 +181,10 @@ export function VoiceSettings({ settings, onChange }: VoiceSettingsProps) {
           maxLength={64}
           list={capabilities?.voices?.length ? voiceListId : undefined}
           value={voiceNameDraft}
+          placeholder={
+            capabilities?.voices?.[0] ? `Server default (${capabilities.voices[0]})` : 'Server default (Aoede)'
+          }
+          hint="Leave blank to use the server default voice."
           onChange={(e) => setVoiceNameDraft(e.target.value.slice(0, 64))}
           onBlur={commitVoiceName}
           onKeyDown={(e) => {
@@ -202,6 +206,8 @@ export function VoiceSettings({ settings, onChange }: VoiceSettingsProps) {
           type="text"
           maxLength={128}
           value={voiceModelDraft}
+          placeholder={capabilities?.model ? `Server default (${capabilities.model})` : 'Server default'}
+          hint="Leave blank to use the server default live model."
           onChange={(e) => setVoiceModelDraft(e.target.value.slice(0, 128))}
           onBlur={commitVoiceModel}
           onKeyDown={(e) => {

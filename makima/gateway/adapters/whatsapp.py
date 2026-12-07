@@ -14,13 +14,14 @@ import hmac
 import logging
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 
 import httpx
 
 from makima.core.http_pool import get_shared_client
-from makima.gateway.adapters.base import BaseAdapter, split_message
+from makima.gateway.adapters.base import BaseAdapter, PendingApproval, split_message
 
 if TYPE_CHECKING:
     from makima.core.engine import HermesAgentEngine
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("makima.gateway.adapters.whatsapp")
 
 PAIRING_CODE_REGEX = re.compile(r"\b(MK-[A-Z0-9]{4})\b", re.IGNORECASE)
+APPROVAL_COMMAND_REGEX = re.compile(r"^\s*(ALLOW|DENY)\s+([A-Z0-9]{4,16})\s*$", re.IGNORECASE)
 
 
 def normalize_whatsapp_jid(recipient: Union[str, int]) -> str:
@@ -196,7 +198,7 @@ class WhatsAppAdapter(BaseAdapter):
                     confirm_text = (
                         "✅ *Pairing Successful!*\n\n"
                         f"Your WhatsApp number (+{sender_phone}) has been authorized.\n"
-                        "How can Makima assist you today?"
+                        "How can NEURIX AI assist you today?"
                     )
                     await self.send_message(sender_phone, confirm_text)
                     return {"status": "paired", "sender": sender_phone}
@@ -204,7 +206,7 @@ class WhatsAppAdapter(BaseAdapter):
                     fail_text = (
                         "❌ *Pairing Failed*\n\n"
                         f"The code '{code}' is invalid, already consumed, or expired.\n"
-                        "Please request a fresh code on the Makima host console."
+                        "Please request a fresh code on the NEURIX AI host console."
                     )
                     await self.send_message(sender_phone, fail_text)
                     return {"status": "pairing_failed", "sender": sender_phone}
@@ -213,29 +215,129 @@ class WhatsAppAdapter(BaseAdapter):
         if not self._is_sender_authorized(sender_phone):
             unauth_msg = (
                 "🔒 *Authorization Required*\n\n"
-                "This Makima assistant instance is private.\n"
+                "This NEURIX AI assistant instance is private.\n"
                 "To authorize your phone number:\n"
-                "1. Ask the host to generate a pairing code on the Makima console.\n"
+                "1. Ask the host to generate a pairing code on the NEURIX AI console.\n"
                 "2. Reply with: `!pair <CODE>` (e.g. `!pair MK-8921`)\n\n"
                 f"Your number: +{sender_phone}"
             )
             await self.send_message(reply_target, unauth_msg)
             return {"status": "unauthorized", "sender": sender_phone}
 
-        # 3. Authorized Message: Dispatch to HermesAgentEngine
-        response_text = await self.process_user_query(
-            user_id=sender_phone,
-            query=text,
-            user_display_name=sender_name,
+        # 2.5. Intercept HITL approval replies ("ALLOW <CODE>" / "DENY <CODE>") before query dispatch
+        approval_match = APPROVAL_COMMAND_REGEX.match(text)
+        if approval_match:
+            approved = approval_match.group(1).upper() == "ALLOW"
+            code = approval_match.group(2).upper()
+            res = self._approval_coordinator.resolve(
+                platform="whatsapp",
+                chat_id=reply_target,
+                nonce=code,
+                actor_id=sender_phone,
+                approved=approved,
+            )
+            if res.status in ("approved", "denied"):
+                label = "✅ Approved" if res.status == "approved" else "❌ Denied"
+                await self.send_message(reply_target, f"{label} action ({code}).")
+                return {
+                    "status": "approval_resolved",
+                    "decision": res.status,
+                    "code": code,
+                    "sender": sender_phone,
+                    "chat_id": reply_target,
+                }
+            if res.status == "forbidden":
+                await self.send_message(
+                    reply_target,
+                    "⛔ Only the original requester can approve or deny this action.",
+                )
+                return {
+                    "status": "approval_rejected",
+                    "reason": "requester_mismatch",
+                    "code": code,
+                    "sender": sender_phone,
+                    "chat_id": reply_target,
+                }
+            await self.send_message(
+                reply_target,
+                f"⚠️ No active approval request found for code '{code}'.",
+            )
+            return {
+                "status": "approval_not_found",
+                "code": code,
+                "sender": sender_phone,
+                "chat_id": reply_target,
+            }
+
+        # 3. Guard empty message body
+        if not text:
+            return {"status": "ignored", "reason": "empty_text"}
+
+        # 4. Authorized Message: Non-blocking tracked background dispatch with HITL handler
+        async def _send_approval_prompt(
+            pending: PendingApproval,
+            tool_args: Dict[str, Any],
+            risk_info: Dict[str, Any],
+        ) -> None:
+            preview = self.format_approval_preview(
+                pending.tool_name, tool_args, risk_info, max_chars=500
+            )
+            risk_level = str(
+                (risk_info or {}).get("risk_level") or (risk_info or {}).get("level") or "high"
+            ).upper()
+            reason = str((risk_info or {}).get("reason") or "Interactive approval required.")
+            prompt_msg = (
+                f"🔐 *Approval Required ({pending.nonce})*\n"
+                f"Tool: {pending.tool_name}\n"
+                f"Risk: {risk_level} — {reason}\n"
+                f"Args: {preview}\n\n"
+                f"Reply with:\n"
+                f"ALLOW {pending.nonce}\n"
+                f"or\n"
+                f"DENY {pending.nonce}\n"
+                f"(Expires in {int(round(self.approval_timeout_seconds))}s)"
+            )
+            await self.send_message(reply_target, prompt_msg)
+
+        approval_handler = self.build_approval_handler(
+            chat_id=reply_target,
+            requester_id=sender_phone,
+            send_prompt=_send_approval_prompt,
         )
 
-        # 4. Deliver response via WhatsApp bridge
-        await self.send_message(reply_target, response_text)
+        async def _process_and_reply() -> None:
+            try:
+                response_text = await self.process_user_query(
+                    user_id=sender_phone,
+                    query=text,
+                    user_display_name=sender_name,
+                    approval_handler=approval_handler,
+                )
+                await self.send_message(reply_target, response_text)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error(
+                    f"Background WhatsApp query error for {reply_target}: {exc}",
+                    exc_info=True,
+                )
+                try:
+                    await self.send_message(
+                        reply_target,
+                        f"⚠️ Error processing request: {type(exc).__name__}: {str(exc)}",
+                    )
+                except Exception:
+                    pass
 
+        task = self.track_background_task(
+            _process_and_reply(),
+            name=f"wa:{reply_target}:{uuid.uuid4().hex[:6]}",
+        )
         return {
-            "status": "success",
+            "status": "accepted",
             "sender": sender_phone,
-            "response": response_text,
+            "chat_id": reply_target,
+            "task_id": task.get_name(),
         }
 
     # -----------------------------------------------------------------------
@@ -302,7 +404,10 @@ class WhatsAppAdapter(BaseAdapter):
         """
         Sends a document or media file to a WhatsApp recipient.
         """
-        phone = normalize_whatsapp_jid(recipient_id)
+        raw_recipient = str(recipient_id).strip()
+        is_group_jid = raw_recipient.endswith("@g.us")
+        phone = raw_recipient if is_group_jid else normalize_whatsapp_jid(recipient_id)
+        target_jid = raw_recipient if is_group_jid else f"{phone}@s.whatsapp.net"
         p = Path(file_path).resolve()
 
         if not p.is_file():
@@ -323,7 +428,7 @@ class WhatsAppAdapter(BaseAdapter):
         if self.bridge_url:
             endpoint = f"{self.bridge_url}/send-media"
             payload = {
-                "to": f"{phone}@s.whatsapp.net",
+                "to": target_jid,
                 "filename": p.name,
                 "data": b64_content,
                 "caption": caption or "",
@@ -356,7 +461,10 @@ class WhatsAppAdapter(BaseAdapter):
         logger.info(f"WhatsApp adapter started (Bridge endpoint: {self.bridge_url or 'local/webhook-only'}).")
 
     async def stop(self) -> None:
-        """Stops WhatsApp adapter and closes custom injected HTTP session if present."""
+        """Stops WhatsApp adapter, cancels pending approvals, drains tasks, and closes HTTP session."""
+        self._approval_coordinator.cancel_all(platform="whatsapp")
+        await self.drain_background_tasks()
+
         if self._custom_client and not self._custom_client.is_closed:
             await self._custom_client.aclose()
 

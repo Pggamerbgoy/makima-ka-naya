@@ -15,11 +15,11 @@ import logging
 import re
 import sys
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
 
 from pydantic import BaseModel, Field
 
-from makima.core.context import ContextCompressor
+from makima.core.context import ContextCompressor, filter_poisoned_history
 from makima.core.guardrails import DangerousCommandError, Guardrails
 from makima.core.prompts import DEFAULT_HERMES_SYSTEM_PROMPT
 from makima.provider.adapters.base import Message, ProviderResponse, ToolCall
@@ -116,6 +116,50 @@ class HermesAgentEngine:
     """
 
     DEFAULT_SYSTEM_PROMPT: str = DEFAULT_HERMES_SYSTEM_PROMPT
+
+    def _compose_system_prompt(
+        self,
+        system_prompt: Optional[str] = None,
+        *,
+        system_prompt_mode: Literal["append", "replace"] = "replace",
+        custom_instructions: Optional[str] = None,
+        replace_system_prompt: bool = False,
+    ) -> str:
+        """
+        Preserve DEFAULT_SYSTEM_PROMPT at Byte 0 for append/custom_instructions paths
+        while supporting explicit replacement for benchmark and internal callers.
+        """
+        sys_text = system_prompt.strip() if isinstance(system_prompt, str) else ""
+        custom_text = custom_instructions.strip() if isinstance(custom_instructions, str) else ""
+        mode = "replace" if replace_system_prompt else (system_prompt_mode or "replace").strip().lower()
+
+        if mode == "append":
+            extra_parts: List[str] = []
+            if sys_text:
+                extra_parts.append(sys_text)
+            if custom_text and custom_text != sys_text:
+                extra_parts.append(custom_text)
+            extra = "\n\n".join(extra_parts).strip()
+            if not extra:
+                return self.DEFAULT_SYSTEM_PROMPT
+            return (
+                f"{self.DEFAULT_SYSTEM_PROMPT}\n\n---\n\n"
+                f"<dynamic_context>\n<user_custom_instructions>\n{extra}\n</user_custom_instructions>\n</dynamic_context>"
+            )
+
+        base_prompt = (
+            system_prompt
+            if (replace_system_prompt and isinstance(system_prompt, str) and sys_text)
+            else (sys_text if sys_text else self.DEFAULT_SYSTEM_PROMPT)
+        )
+        if not custom_text:
+            return base_prompt
+        return (
+            f"{base_prompt}\n\n---\n\n"
+            f"<dynamic_context>\n<user_custom_instructions>\n{custom_text}\n</user_custom_instructions>\n</dynamic_context>"
+        )
+
+    compose_system_prompt = _compose_system_prompt
 
     @staticmethod
     def _extract_suggestions(text: str) -> tuple[str, list[str]]:
@@ -345,7 +389,7 @@ class HermesAgentEngine:
         memory_idle_seconds: int = 60,
     ):
         self.router = router or ParetoRouter()
-        self.compressor = compressor or ContextCompressor()
+        self.compressor = compressor or ContextCompressor(min_tail_user_turns=4)
         self.guardrails = guardrails or Guardrails()
         self.default_task = default_task
         self.max_turns = max_turns
@@ -384,6 +428,7 @@ class HermesAgentEngine:
 
         # Background task registry — strong references prevent GC mid-execution
         self._background_tasks: Set[asyncio.Task] = set()
+        self._persist_tasks_by_session: Dict[str, Set[asyncio.Task]] = {}
 
     def create_background_task(self, coro: Any, name: Optional[str] = None) -> asyncio.Task:
         """Schedules a coroutine as a background task, holding a strong reference to prevent GC."""
@@ -391,6 +436,85 @@ class HermesAgentEngine:
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
         return task
+
+    def _schedule_persist_turns(
+        self,
+        session_id: str,
+        messages: List[Message],
+        turn_offset: int,
+        execution_meta: Optional[Dict[str, Any]] = None,
+        task_name: str = "persist_turns",
+    ) -> None:
+        """Track per-session episodic write tasks so subsequent reads can flush pending writes."""
+        task = self.create_background_task(
+            self._persist_turns_background(
+                session_id, messages, turn_offset, execution_meta=execution_meta
+            ),
+            name=task_name,
+        )
+        session_tasks = self._persist_tasks_by_session.setdefault(session_id, set())
+        session_tasks.add(task)
+
+        def _cleanup(done_task: asyncio.Task) -> None:
+            bucket = self._persist_tasks_by_session.get(session_id)
+            if bucket is not None:
+                bucket.discard(done_task)
+                if not bucket:
+                    self._persist_tasks_by_session.pop(session_id, None)
+
+        task.add_done_callback(_cleanup)
+
+    async def flush_session_persistence(
+        self, session_id: Optional[str], timeout: float = 10.0
+    ) -> None:
+        """Wait for any in-flight episodic persistence tasks for a session before reading history."""
+        if not session_id:
+            return
+        pending = [t for t in self._persist_tasks_by_session.get(session_id, ()) if not t.done()]
+        if not pending:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*pending, return_exceptions=True),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Timed out after %.1fs flushing %d episodic persist task(s) for session '%s'",
+                timeout,
+                len(pending),
+                session_id,
+            )
+        except Exception as exc:
+            logger.debug("Flush persistence warning for session '%s': %s", session_id, exc)
+
+    async def _persist_turns_now(
+        self,
+        session_id: str,
+        messages: List[Message],
+        turn_offset: int,
+        execution_meta: Optional[Dict[str, Any]] = None,
+        timeout: float = 10.0,
+    ) -> None:
+        """Await episodic turn persistence before returning so immediate follow-ups see all turns."""
+        if not session_id or self.episodic_memory is None:
+            return
+        try:
+            await asyncio.wait_for(
+                self._persist_turns_background(
+                    session_id, messages, turn_offset, execution_meta=execution_meta
+                ),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Timed out after %.1fs persisting %d turn(s) for session '%s'",
+                timeout,
+                len(messages),
+                session_id,
+            )
+        except Exception as exc:
+            logger.warning("EpisodicMemory inline persistence failed for session '%s': %s", session_id, exc)
 
     async def wait_background_tasks(self, timeout: Optional[float] = None) -> None:
         """Awaits all currently tracked active background tasks."""
@@ -466,42 +590,60 @@ class HermesAgentEngine:
         context = "\n".join(parts)
         return context[:3000]
 
+    @staticmethod
+    def _extract_provider_model_and_limit(
+        provider_obj: Any, fallback_model: str = ""
+    ) -> Tuple[str, Optional[int]]:
+        if provider_obj is None:
+            return fallback_model, None
+        p_cfg = getattr(provider_obj, "config", None)
+        if not p_cfg:
+            return fallback_model, None
+        model_name = getattr(p_cfg, "model", None) or fallback_model
+        raw_lim = getattr(p_cfg, "context_limit", None)
+        configured_limit = raw_lim if (isinstance(raw_lim, int) and raw_lim > 0) else None
+        return model_name, configured_limit
+
     def _resolve_model_and_context_limit(
         self,
-        active_task: str = "general",
+        active_task: str = "fast_chat",
         preferred_backend: Optional[str] = None,
     ) -> Tuple[str, int]:
         """
         Resolves the target model identifier and effective context window token limit.
-        Checks:
-          1. Candidate Provider's BackendConfig.context_limit (user setting from YAML).
-          2. Known model name patterns via ContextCompressor.get_model_context_limit().
-          3. ContextCompressor.max_tokens default (286,000 tokens).
+        Checks candidate BackendConfig.context_limit (including direct _providers lookup for
+        preferred_backend), then known model patterns, then ContextCompressor.max_tokens.
         """
         model_name = preferred_backend or ""
         configured_limit: Optional[int] = None
+        candidates = []
 
         if self.router is not None:
             try:
-                candidates = self.router.get_ranked_candidates(active_task)
+                candidates = self.router.get_ranked_candidates(active_task) or []
+                candidate_provider = None
                 if preferred_backend:
                     matched = [c for c in candidates if c.name == preferred_backend]
-                    candidate = matched[0] if matched else (candidates[0] if candidates else None)
-                else:
-                    candidate = candidates[0] if candidates else None
-
-                if candidate and hasattr(candidate, "provider"):
-                    p_cfg = getattr(candidate.provider, "config", None)
-                    if p_cfg:
-                        model_name = getattr(p_cfg, "model", None) or model_name
-                        raw_lim = getattr(p_cfg, "context_limit", None)
-                        if raw_lim and isinstance(raw_lim, int) and raw_lim > 0:
-                            configured_limit = raw_lim
+                    providers = getattr(self.router, "_providers", None)
+                    candidate_provider = (
+                        matched[0].provider
+                        if matched
+                        else (providers.get(preferred_backend) if isinstance(providers, dict) else None)
+                    )
+                elif candidates:
+                    candidate_provider = candidates[0].provider
+                model_name, configured_limit = self._extract_provider_model_and_limit(
+                    candidate_provider, model_name
+                )
             except Exception as exc:
                 logger.debug("Router candidate resolution in _resolve_model_and_context_limit: %s", exc)
 
         if configured_limit is None:
             configured_limit = ContextCompressor.get_model_context_limit(model_name)
+
+        if configured_limit is None and preferred_backend and candidates:
+            top_prov = getattr(candidates[0], "provider", None)
+            model_name, configured_limit = self._extract_provider_model_and_limit(top_prov, model_name)
 
         if configured_limit is None:
             configured_limit = getattr(self.compressor, "max_tokens", 286_000)
@@ -513,7 +655,7 @@ class HermesAgentEngine:
         system_prompt: Optional[str] = None,
         current_prompt: Optional[str] = None,
         tool_schemas: Optional[List[Dict[str, Any]]] = None,
-        active_task: str = "general",
+        active_task: str = "fast_chat",
         preferred_backend: Optional[str] = None,
         max_output_tokens: int = 4096,
         max_allowed_history: Optional[int] = None,
@@ -959,6 +1101,10 @@ class HermesAgentEngine:
                     msg_meta["tool_call_id"] = msg.tool_call_id
                 if getattr(msg, "name", None):
                     msg_meta["name"] = msg.name
+                if getattr(msg, "reasoning_content", None):
+                    msg_meta["reasoning_content"] = msg.reasoning_content
+                if getattr(msg, "thought_parts", None):
+                    msg_meta["thought_parts"] = msg.thought_parts
                 if msg.role == "assistant":
                     if execution_meta:
                         msg_meta.update(execution_meta)
@@ -1000,6 +1146,119 @@ class HermesAgentEngine:
         except Exception as e:
             logger.debug(f"Implicit preference learning skipped: {e}")
 
+    async def _synthesize_skill_background(
+        self,
+        *,
+        prompt: str,
+        messages: List[Message],
+        final_response: str,
+        preferred_backend: Optional[str] = None,
+    ) -> None:
+        if self.skills_loader is None:
+            return
+        fn = getattr(self.skills_loader, "synthesize_skill_from_run", None)
+        if not callable(fn):
+            return
+        try:
+            if inspect.iscoroutinefunction(fn):
+                await fn(
+                    prompt=prompt,
+                    messages=messages,
+                    final_response=final_response,
+                    router=self.router,
+                    preferred_backend=preferred_backend,
+                )
+            else:
+                res = await asyncio.to_thread(
+                    fn,
+                    prompt=prompt,
+                    messages=messages,
+                    final_response=final_response,
+                    router=self.router,
+                    preferred_backend=preferred_backend,
+                )
+                if inspect.isawaitable(res):
+                    await res
+        except Exception as exc:
+            logger.debug("Background skill synthesis skipped: %s", exc)
+
+    def _maybe_schedule_skill_synthesis(
+        self,
+        *,
+        prompt: Optional[str],
+        run_messages: Sequence[Message],
+        result: EngineResult,
+        persist_to_memory: bool,
+        preferred_backend: Optional[str] = None,
+    ) -> None:
+        if not persist_to_memory or not result.completed or result.tool_calls_executed < 3:
+            return
+        if self.skills_loader is None or not callable(
+            getattr(self.skills_loader, "synthesize_skill_from_run", None)
+        ):
+            return
+        try:
+            from makima.config import get_settings
+
+            if not bool(getattr(getattr(get_settings(), "skills", None), "auto_synthesize", False)):
+                return
+        except Exception:
+            return
+        self.create_background_task(
+            self._synthesize_skill_background(
+                prompt=prompt or "",
+                messages=list(run_messages),
+                final_response=result.content,
+                preferred_backend=preferred_backend,
+            ),
+            name="skill_synthesis",
+        )
+
+    async def _retry_empty_completion(
+        self,
+        *,
+        active_task: str,
+        working_messages: Sequence[Message],
+        effective_system_prompt: str,
+        browser_state_block: str,
+        effective_max_tokens: Optional[int],
+        preferred_backend: Optional[str],
+        on_chunk: Optional[Callable[[str], Any]],
+    ) -> Tuple[Optional[ProviderResponse], Optional[str]]:
+        """Perform one bounded tool-free synthesis retry when a no-tool turn returns empty text."""
+        retry_system_prompt = (
+            f"{effective_system_prompt}\n\n"
+            "[SYSTEM DIRECTIVE: Your previous response produced no visible answer. "
+            "Do NOT call any tools and do NOT emit hidden reasoning. "
+            "Provide a concise, complete final answer directly for the user now.]"
+        )
+        messages_for_retry = self._attach_transient_turn_suffixes(
+            working_messages,
+            runtime_block=self._get_runtime_context_block(),
+            browser_state_block=browser_state_block,
+        )
+        retry_kwargs: Dict[str, Any] = {
+            "task": active_task,
+            "messages": messages_for_retry,
+            "system_prompt": retry_system_prompt,
+            "tools": None,
+            "tool_choice": "none",
+            "force_synthesis": True,
+            "enable_thinking": False,
+            "temperature": 0.0,
+            "max_tokens": effective_max_tokens,
+        }
+        if preferred_backend:
+            retry_kwargs["preferred_backend"] = preferred_backend
+        if on_chunk is not None:
+            retry_kwargs["on_chunk"] = on_chunk
+        try:
+            resp = await self.router.execute_with_fallback(**retry_kwargs)
+            return resp, None
+        except Exception as exc:
+            logger.warning("Bounded empty-completion synthesis retry failed: %s", exc)
+            return None, f"{type(exc).__name__}: {exc}"
+
     async def run(
         self,
         prompt: Optional[str] = None,
@@ -1013,9 +1272,16 @@ class HermesAgentEngine:
         max_tokens: Optional[int] = None,
         preferred_backend: Optional[str] = None,
         on_turn_end: Optional[Callable[[int, ProviderResponse], Any]] = None,
+        on_chunk: Optional[Callable[[str], Any]] = None,
         session_id: Optional[str] = None,
         tool_tags: Optional[List[str]] = None,
-        thinking_mode: Optional[str] = "on",
+        thinking_mode: Optional[str] = "auto",
+        history_preloaded: bool = False,
+        replace_system_prompt: bool = False,
+        system_prompt_mode: Literal["append", "replace"] = "replace",
+        custom_instructions: Optional[str] = None,
+        persist_user_message: bool = True,
+        persist_to_memory: bool = True,
         **kwargs: Any,
     ) -> EngineResult:
         """
@@ -1024,7 +1290,8 @@ class HermesAgentEngine:
         Args:
             prompt: Optional user query string.
             messages: Optional existing conversation history.
-            system_prompt: Custom system prompt instructions.
+            system_prompt: Custom system prompt instructions (appended to DEFAULT_SYSTEM_PROMPT
+                unless replace_system_prompt=True).
             tools: Tool declarations list or ToolRegistry duck-type with get_schemas().
             tool_executor: Tool dispatch function (name, args) -> result.
             task: Task cascade identifier for ParetoRouter (e.g. 'fast_chat', 'code').
@@ -1034,17 +1301,26 @@ class HermesAgentEngine:
             preferred_backend: Optional configured backend to try first while
                 retaining normal availability and fallback behavior.
             on_turn_end: Optional callback invoked after each model turn.
+            on_chunk: Optional streaming callback invoked with incremental response text deltas.
             session_id: Optional session identifier for EpisodicMemory grouping.
             tool_tags: Optional tag filter to dynamically scope schemas from ToolRegistry.
-            thinking_mode: Optional thinking control ('off', 'auto', 'on'). Defaults to 'on'.
+            thinking_mode: Optional thinking control ('off', 'auto', 'on'). Defaults to 'auto'.
+            history_preloaded: Set True when the caller already loaded/filtered session history.
+            replace_system_prompt: Set True to fully replace DEFAULT_SYSTEM_PROMPT with system_prompt.
         """
         start_time = time.monotonic()
         active_task = task or self.default_task
         limit_turns = max_turns if max_turns is not None else self.max_turns
-        effective_system_prompt = system_prompt or self.DEFAULT_SYSTEM_PROMPT
+        effective_system_prompt = self._compose_system_prompt(
+            system_prompt,
+            system_prompt_mode=system_prompt_mode,
+            custom_instructions=custom_instructions,
+            replace_system_prompt=replace_system_prompt,
+        )
 
         # Resolve whether extended model thinking (Chain-of-Thought) should be enabled
-        mode_norm = (thinking_mode or "on").strip().lower()
+        thinking_mode = thinking_mode or "auto"
+        mode_norm = thinking_mode.strip().lower()
         if mode_norm in ("on", "true", "1", "enabled"):
             enable_thinking = True
         elif mode_norm == "auto":
@@ -1073,8 +1349,11 @@ class HermesAgentEngine:
         # Memory & Skills context injection — run concurrently via asyncio.gather
         # Skip heavy ONNX embedding lookup on trivial ultra-short greetings (<12 chars)
         query_for_memory = (prompt or "").strip()
-        is_trivial_greeting = len(query_for_memory) < 15 and query_for_memory.lower() in {
-            "hi", "hello", "hey", "hii", "helo", "yo", "sup", "ok", "okay", "thanks", "thank you", "namaste", "aur batao"
+        greeting_norm = re.sub(r"[^a-z0-9\s]", "", query_for_memory.lower()).strip()
+        is_trivial_greeting = len(greeting_norm) <= 20 and greeting_norm in {
+            "hi", "hello", "hey", "hii", "helo", "yo", "sup", "ok", "okay", "thanks", "thank you",
+            "namaste", "aur batao", "hi neurix", "hi neurix ai", "hello neurix", "hello neurix ai",
+            "hey neurix", "hey neurix ai", "namaste neurix", "namaste neurix ai",
         }
         mem_coro = (
             self._build_memory_context(query_for_memory if not is_trivial_greeting else "", session_id)
@@ -1225,9 +1504,11 @@ class HermesAgentEngine:
 
         # Normalize working messages
         working_messages: List[Message] = []
-        if messages:
-            working_messages.extend(messages)
+        if messages or history_preloaded:
+            if messages:
+                working_messages.extend(messages)
         elif session_id and self.episodic_memory is not None:
+            await self.flush_session_persistence(session_id)
             # Rehydrate history from the actual remaining model context budget.
             # The current prompt, system prompt, tool schemas, completion reserve, and
             # safety headroom are deducted before any episodic rows are loaded.
@@ -1263,10 +1544,11 @@ class HermesAgentEngine:
                                 session_id,
                             )
                             history_messages = []
-                    working_messages.extend(history_messages)
+                    filtered_history = filter_poisoned_history(history_messages)
+                    working_messages.extend(filtered_history)
                     logger.info(
                         "Rehydrated %d history messages for session '%s' using token budget: %d tokens",
-                        len(history_messages),
+                        len(filtered_history),
                         session_id,
                         history_budget,
                     )
@@ -1287,7 +1569,8 @@ class HermesAgentEngine:
         if prompt:
             user_message = Message(role="user", content=prompt)
             working_messages.append(user_message)
-            run_messages.append(user_message)
+            if persist_user_message:
+                run_messages.append(user_message)
 
         if not working_messages:
             raise ValueError("HermesAgentEngine requires either 'prompt' or non-empty 'messages'.")
@@ -1339,23 +1622,24 @@ class HermesAgentEngine:
                 pass
 
             # 1. Dynamic Context Compression Check
-            current_model = last_model_used or preferred_backend
-            # Turn-1 fix: last_model_used is empty on the first turn, so probe the router
-            # to get the actual model name and context_limit for correct compression detection.
-            # We read config.context_limit directly from BackendConfig (set in settings.yaml)
-            # rather than relying on a hardcoded model-name→limit table, so user YAML wins.
+            # Always resolve real BackendConfig.context_limit (including when preferred_backend is set)
+            # so 1M (gemini), 131K (nvidia_nim), and 64K (openrouter_free) budgets are enforced accurately.
+            resolved_model, resolved_limit = self._resolve_model_and_context_limit(
+                active_task, preferred_backend
+            )
+            current_model = last_model_used or resolved_model or preferred_backend
+            custom_comp_budget = (
+                getattr(self.compressor, "max_tokens", ContextCompressor.DEFAULT_MAX_TOKENS)
+                != ContextCompressor.DEFAULT_MAX_TOKENS
+            )
             turn1_context_limit: Optional[int] = None
-            if not current_model and self.router is not None:
-                try:
-                    top_candidates = self.router.get_ranked_candidates(active_task)
-                    if top_candidates:
-                        top_config = top_candidates[0].provider.config
-                        current_model = getattr(top_config, "model", None) or ""
-                        raw_limit = getattr(top_config, "context_limit", None)
-                        if raw_limit and isinstance(raw_limit, int) and raw_limit > 0:
-                            turn1_context_limit = raw_limit
-                except Exception:
-                    pass  # Graceful degradation: compressor falls back to 128K default
+            if not custom_comp_budget:
+                model_specific_limit = (
+                    ContextCompressor.get_model_context_limit(last_model_used)
+                    if last_model_used
+                    else None
+                )
+                turn1_context_limit = model_specific_limit or resolved_limit
 
             if self.compressor.needs_compression(
                 working_messages,
@@ -1364,12 +1648,22 @@ class HermesAgentEngine:
                 max_tokens=turn1_context_limit,
             ):
                 logger.info(f"Context exceeds budget at turn {turn}. Performing middle-turn compression.")
-                working_messages = self.compressor.compress(
-                    working_messages,
-                    system_prompt=turn_system_prompt,
-                    model=current_model,
-                    max_tokens=turn1_context_limit,
-                )
+                if hasattr(self.compressor, "compress_async"):
+                    working_messages = await self.compressor.compress_async(
+                        working_messages,
+                        system_prompt=turn_system_prompt,
+                        model=current_model,
+                        max_tokens=turn1_context_limit,
+                        router=self.router if _is_live_pareto_router(self.router) else None,
+                        preferred_backend=preferred_backend,
+                    )
+                else:
+                    working_messages = self.compressor.compress(
+                        working_messages,
+                        system_prompt=turn_system_prompt,
+                        model=current_model,
+                        max_tokens=turn1_context_limit,
+                    )
 
             # 2. Semantic selection + persistent discovery meta-tool & hydrated schemas
             active_tools_for_turn = tool_catalog_schemas
@@ -1488,8 +1782,9 @@ class HermesAgentEngine:
             # integrations that predate backend pinning.
             if preferred_backend:
                 router_kwargs["preferred_backend"] = preferred_backend
-            if thinking_mode is not None:
-                router_kwargs["enable_thinking"] = enable_thinking
+            router_kwargs["enable_thinking"] = False if force_synthesis_next_turn else enable_thinking
+            if on_chunk is not None:
+                router_kwargs["on_chunk"] = on_chunk
             response: ProviderResponse = await self.router.execute_with_fallback(**router_kwargs)
 
             last_model_used = response.model
@@ -1537,6 +1832,100 @@ class HermesAgentEngine:
 
             # Finalize only when the provider returned no structured tool calls.
             if not response.tool_calls:
+                if not (response.content or "").strip():
+                    if working_messages and working_messages[-1] is assistant_msg:
+                        working_messages.pop()
+                    if run_messages and run_messages[-1] is assistant_msg:
+                        run_messages.pop()
+
+                    retry_resp, retry_err = await self._retry_empty_completion(
+                        active_task=active_task,
+                        working_messages=working_messages,
+                        effective_system_prompt=effective_system_prompt,
+                        browser_state_block=browser_state_block,
+                        effective_max_tokens=effective_max_tokens,
+                        preferred_backend=preferred_backend,
+                        on_chunk=on_chunk,
+                    )
+                    if (
+                        retry_resp is not None
+                        and not retry_resp.tool_calls
+                        and (retry_resp.content or "").strip()
+                    ):
+                        response = retry_resp
+                        last_model_used = retry_resp.model or last_model_used
+                        last_finish_reason = retry_resp.finish_reason or last_finish_reason
+                        if retry_resp.usage and isinstance(retry_resp.usage, dict):
+                            total_cached_tokens += int(retry_resp.usage.get("cached_tokens", 0) or 0)
+                        assistant_msg = Message(
+                            role="assistant",
+                            content=retry_resp.content,
+                            reasoning_content=getattr(retry_resp, "reasoning_content", None),
+                            thought_parts=getattr(retry_resp, "thought_parts", None),
+                        )
+                        working_messages.append(assistant_msg)
+                        run_messages.append(assistant_msg)
+                    else:
+                        elapsed_ms = (time.monotonic() - start_time) * 1000.0
+                        fail_finish_reason = (
+                            (getattr(retry_resp, "finish_reason", None) if retry_resp is not None else None)
+                            or last_finish_reason
+                            or "empty"
+                        )
+                        fail_model = (
+                            (getattr(retry_resp, "model", None) if retry_resp is not None else None)
+                            or last_model_used
+                        )
+                        if retry_err:
+                            fail_msg = (
+                                f"[EMPTY_RESPONSE] Model returned an empty response without tool calls "
+                                f"(finish_reason={fail_finish_reason}). Retry failed: {retry_err}"
+                            )
+                        else:
+                            fail_msg = (
+                                f"[EMPTY_RESPONSE] Model returned an empty response without tool calls "
+                                f"(finish_reason={fail_finish_reason})."
+                            )
+                        result = EngineResult(
+                            content=fail_msg,
+                            messages=working_messages,
+                            turn_count=turn,
+                            tool_calls_executed=total_tool_calls,
+                            completed=False,
+                            finish_reason=fail_finish_reason,
+                            model_used=fail_model,
+                            latency_ms=elapsed_ms,
+                            cached_tokens=total_cached_tokens,
+                            error=fail_msg,
+                        )
+                        if persist_to_memory and session_id and self.episodic_memory is not None and run_messages:
+                            await self._persist_turns_now(
+                                session_id,
+                                list(run_messages),
+                                messages_before,
+                                execution_meta={
+                                    "tool_calls_count": total_tool_calls,
+                                    "model_used": fail_model,
+                                    "latency_ms": elapsed_ms,
+                                    "error": fail_msg,
+                                },
+                            )
+                        if self.telemetry:
+                            self.telemetry.emit_sync(
+                                "engine.run_complete",
+                                {
+                                    "session_id": session_id,
+                                    "turn_count": turn,
+                                    "tool_calls_executed": total_tool_calls,
+                                    "latency_ms": round(elapsed_ms, 2),
+                                    "cached_tokens": total_cached_tokens,
+                                    "model": fail_model,
+                                    "completed": False,
+                                    "error": fail_msg,
+                                },
+                            )
+                        return result
+
                 elapsed_ms = (time.monotonic() - start_time) * 1000.0
                 final_content = response.content or ""
                 # Redact any secrets in final model output
@@ -1561,23 +1950,23 @@ class HermesAgentEngine:
                     suggestions=suggestions,
                 )
 
-                # Fire-and-forget: persist new turns to EpisodicMemory
-                if session_id and self.episodic_memory is not None:
+                # Persist new turns before returning so immediate follow-ups see complete history
+                if persist_to_memory and session_id and self.episodic_memory is not None and run_messages:
                     new_msgs = list(run_messages)
                     exec_meta = {
                         "tool_calls_count": total_tool_calls,
                         "model_used": last_model_used,
                         "latency_ms": elapsed_ms,
                     }
-                    self.create_background_task(
-                        self._persist_turns_background(
-                            session_id, new_msgs, messages_before, execution_meta=exec_meta
-                        ),
-                        name="persist_turns",
+                    await self._persist_turns_now(
+                        session_id,
+                        new_msgs,
+                        messages_before,
+                        execution_meta=exec_meta,
                     )
 
                 # Fire-and-forget: learn implicit user preferences post-turn
-                if self.preference_learner is not None:
+                if persist_to_memory and self.preference_learner is not None:
                     latest_user = next((m.content for m in reversed(working_messages) if m.role == "user"), None)
                     if latest_user:
                         self.create_background_task(
@@ -1598,6 +1987,14 @@ class HermesAgentEngine:
                             "completed": True,
                         },
                     )
+
+                self._maybe_schedule_skill_synthesis(
+                    prompt=prompt,
+                    run_messages=run_messages,
+                    result=result,
+                    persist_to_memory=persist_to_memory,
+                    preferred_backend=preferred_backend,
+                )
 
                 return result
 
@@ -1870,11 +2267,14 @@ class HermesAgentEngine:
                 "tools": None,
                 "tool_choice": "none",
                 "force_synthesis": True,
+                "enable_thinking": False,
                 "temperature": 0.0,
-                "max_tokens": max_tokens,
+                "max_tokens": effective_max_tokens,
             }
             if preferred_backend:
                 synth_kwargs["preferred_backend"] = preferred_backend
+            if on_chunk is not None:
+                synth_kwargs["on_chunk"] = on_chunk
             synth_resp: ProviderResponse = await self.router.execute_with_fallback(**synth_kwargs)
             if not synth_resp.tool_calls and synth_resp.content and synth_resp.content.strip():
                 elapsed_ms = (time.monotonic() - start_time) * 1000.0
@@ -1888,21 +2288,21 @@ class HermesAgentEngine:
                 working_messages.append(synthesis_message)
                 run_messages.append(synthesis_message)
 
-                if session_id and self.episodic_memory is not None:
+                if persist_to_memory and session_id and self.episodic_memory is not None and run_messages:
                     new_msgs = list(run_messages)
                     synth_meta = {
                         "tool_calls_count": total_tool_calls,
                         "model_used": synth_resp.model or last_model_used,
                         "latency_ms": elapsed_ms,
                     }
-                    self.create_background_task(
-                        self._persist_turns_background(
-                            session_id, new_msgs, messages_before, execution_meta=synth_meta
-                        ),
-                        name="persist_synthesis_turns",
+                    await self._persist_turns_now(
+                        session_id,
+                        new_msgs,
+                        messages_before,
+                        execution_meta=synth_meta,
                     )
 
-                return EngineResult(
+                result = EngineResult(
                     content=clean_content,
                     messages=working_messages,
                     turn_count=turn,
@@ -1914,6 +2314,27 @@ class HermesAgentEngine:
                     cached_tokens=total_cached_tokens,
                     suggestions=suggestions,
                 )
+                if self.telemetry:
+                    self.telemetry.emit_sync(
+                        "engine.run_complete",
+                        {
+                            "session_id": session_id,
+                            "turn_count": turn,
+                            "tool_calls_executed": total_tool_calls,
+                            "latency_ms": round(elapsed_ms, 2),
+                            "cached_tokens": total_cached_tokens,
+                            "model": result.model_used,
+                            "completed": True,
+                        },
+                    )
+                self._maybe_schedule_skill_synthesis(
+                    prompt=prompt,
+                    run_messages=run_messages,
+                    result=result,
+                    persist_to_memory=persist_to_memory,
+                    preferred_backend=preferred_backend,
+                )
+                return result
         except Exception as synth_exc:
             logger.debug(f"Final synthesis pass skipped after max_turns: {synth_exc}")
 
@@ -1954,23 +2375,23 @@ class HermesAgentEngine:
             error=cutoff_message,
         )
 
-        # Fire-and-forget: persist new turns even on max_turns cutoff
-        if session_id and self.episodic_memory is not None:
+        # Persist new turns even on max_turns cutoff so user and tool history survive
+        if persist_to_memory and session_id and self.episodic_memory is not None and run_messages:
             new_msgs = list(run_messages)
             cutoff_meta = {
                 "tool_calls_count": total_tool_calls,
                 "model_used": last_model_used,
                 "latency_ms": elapsed_ms,
             }
-            self.create_background_task(
-                self._persist_turns_background(
-                    session_id, new_msgs, messages_before, execution_meta=cutoff_meta
-                ),
-                name="persist_cutoff_turns",
+            await self._persist_turns_now(
+                session_id,
+                new_msgs,
+                messages_before,
+                execution_meta=cutoff_meta,
             )
 
         # Fire-and-forget: learn implicit user preferences post-turn
-        if self.preference_learner is not None:
+        if persist_to_memory and self.preference_learner is not None:
             latest_user = next((m.content for m in reversed(working_messages) if m.role == "user"), None)
             if latest_user:
                 self.create_background_task(

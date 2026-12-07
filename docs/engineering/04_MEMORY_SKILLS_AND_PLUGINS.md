@@ -42,17 +42,17 @@ The production runtime uses SQLite as the source of truth for bounded core block
 
 ### 1.2 Episodic history (`episodic.py`)
 - Raw conversation turns stay in `history.db`; they are not blindly copied into the vector index.
-- `search_fts` uses OR semantics for conversational queries and degrades to `LIKE` when FTS5 is unavailable. History rehydration remains token-budgeted and validates complete tool-call/result pairs.
+- `search_fts` uses OR semantics for conversational queries and degrades to `LIKE` when FTS5 is unavailable. History rehydration remains token-budgeted and repairs missing tool IDs or interrupted mid-turn tool calls via `_repair_turn_tool_pairs()` (`_bind_group_tool_ids` + `_prune_unpaired_tool_calls`) instead of dropping entire user turns; `search_memory` is registered with `always_loaded=True` in `makima/tools/memory.py`.
 - Consolidation uses the persisted cursor and paginates after it, so a large session can be processed across bounded pages. Cursor advancement occurs after each page succeeds; invalid planner output leaves that page eligible for retry.
 
 ### 1.3 Semantic index (`vector_search.py`)
-- `VectorSearchEngine` indexes durable facts and episode digests produced by consolidation. It does not receive every raw turn from the engine's persistence path.
-- Embedding cache keys include `(model_name, text)` and hits update LRU order. sqlite-vec uses cosine distance when available; Python cosine is the fallback backend.
+- `VectorSearchEngine` indexes durable facts and episode digests produced by consolidation (`embedding_model` unified to `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` in `makima/config.py` and `configs/settings.yaml`, matching tool selection). It does not receive every raw turn from the engine's persistence path.
+- Embedding cache keys include `(model_name, text)` and hits update LRU order; `_reconcile_embedding_model()` stores `meta_kv['embedding_model']` and automatically re-indexes persisted `doc_metadata` rows if the configured embedding model changes. sqlite-vec uses cosine distance when available; Python cosine is the fallback backend.
 - The vector index is optional. Lexical fact and chat search remain available without it. Vector index update failures are logged and do not undo the SQLite fact write.
 
 ### 1.4 Sleep-time consolidation (`sleep_consolidator.py`)
-- `HermesAgentEngine` schedules an idle-debounce worker per active session. The gateway adds a periodic sweep for sessions inactive for at least three minutes; both paths use the configured consolidation threshold and cursor.
-- The `fast_chat` planner returns a Pydantic-validated plan containing `ADD`, `UPDATE`, `SUPERSEDE`, or `NOOP` fact operations, bounded block rewrites, and an optional episode digest. Update/supersede IDs must refer to active memories supplied to the planner. Block writes use revisions to detect concurrent edits.
+- `HermesAgentEngine` schedules an idle-debounce worker per active session, `FastAPI lifespan` spawns a periodic `sweep_idle_sessions()` background loop on live `ParetoRouter` runtimes, and `GatewayDaemon` runs its periodic sweep; defaults use `consolidation_min_user_turns: 1` (ensuring even single-exchange sessions consolidate durable facts when idle).
+- `_plan()` strips markdown code fences and surrounding prose via `_extract_json_object()` before Pydantic validation, returning `ADD`, `UPDATE`, `SUPERSEDE`, or `NOOP` fact operations, bounded block rewrites, and an optional episode digest. Update/supersede IDs must refer to active memories supplied to the planner. Block writes use revisions to detect concurrent edits.
 - Sentinel summaries enter through `consolidate_sentinel_summary`. Secrets are excluded by the planner instructions; this is a model instruction, not a substitute for upstream secret filtering.
 - `ImplicitPreferenceLearner` in `reflection.py` remains as a compatibility API for direct callers and legacy tests. It is not wired into the production engine when `CoreMemoryStore` is present. Do not delete it until downstream imports are migrated.
 - Failures are logged and retried on a later idle/sweep pass. A page is not marked processed before the plan is applied. Vector-index failures can leave a saved fact available by FTS but absent from semantic results until reindexed.

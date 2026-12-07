@@ -533,9 +533,6 @@ class GeminiProvider(BaseProvider):
         Returns the cached_content identifier (e.g. 'cachedContents/abc123xyz')
         or None if caching is not applicable, below minimum token floor, or fails.
         """
-        if not self._context_cache_supported:
-            return None
-
         if not gemini_tools and not system_prompt:
             return None
 
@@ -553,6 +550,13 @@ class GeminiProvider(BaseProvider):
 
         tools_blob = json.dumps(tools_summary, sort_keys=True, separators=(",", ":"))
         cache_seed = f"{self.config.model}:{system_prompt or ''}:{tools_blob}"
+        if not self._context_cache_supported:
+            recovery_chars = getattr(self, "_cache_recovery_seed_chars", 0)
+            if recovery_chars > 0 and len(cache_seed) >= recovery_chars:
+                self._context_cache_supported = True
+            else:
+                return None
+
         cache_key = hashlib.sha256(cache_seed.encode("utf-8")).hexdigest()
 
         now = time.monotonic()
@@ -585,6 +589,17 @@ class GeminiProvider(BaseProvider):
             self._last_cache_fallback_reason = err_msg
             if any(w in err_lower for w in ("minimum", "token", "insufficient", "32768", "too small", "min_total", "freetier", "limit=0", "resource_exhausted", "quota", "not supported", "unsupported")):
                 self._context_cache_supported = False
+                is_permanent = any(
+                    w in err_lower for w in ("freetier", "limit=0", "resource_exhausted", "quota", "not supported", "unsupported")
+                )
+                if not is_permanent and any(
+                    w in err_lower for w in ("minimum", "token", "insufficient", "32768", "too small", "min_total")
+                ):
+                    m_req = re.search(r"(?:min_total_token_count[=:\s]+|requires\s+)(\d+)", err_lower)
+                    min_toks = int(m_req.group(1)) if m_req else 32768
+                    self._cache_recovery_seed_chars = max(len(cache_seed) * 2, min_toks * 4)
+                else:
+                    self._cache_recovery_seed_chars = 0
                 logger.warning(
                     "Disabling Gemini KV Context Caching for model %s due to threshold/support error: %s",
                     self.config.model,
@@ -670,7 +685,7 @@ class GeminiProvider(BaseProvider):
         protecting the strict 65,000 TPM free-tier quota while leaving tool definitions untouched.
         """
         base_instruction = (
-            "You are Makima, a concise and proactive voice AI in Jarvis Mode. "
+            "You are NEURIX AI, a concise and proactive voice AI in Jarvis Mode. "
             "Speak directly and conversationally without markdown, code blocks, or verbose preambles. "
             "Invoke tools directly for media, browser, and OS actions.\n"
             "RULES:\n"
@@ -683,9 +698,13 @@ class GeminiProvider(BaseProvider):
         if len(system_prompt.strip()) < 500:
             return system_prompt
 
-        # Extract any dynamic memory context if present (<memory>...</memory>)
-        memory_match = re.search(r"<memory>.*?</memory>", system_prompt, flags=re.DOTALL)
-        memory_part = f"\n{memory_match.group(0)}" if memory_match else ""
+        # Preserve core memory, recalled memory, and bound recent conversation blocks if present
+        memory_blocks = re.findall(
+            r"(?:<core_memory>.*?</core_memory>|<memory>.*?</memory>|<recent_conversation>.*?</recent_conversation>)",
+            system_prompt,
+            flags=re.DOTALL,
+        )
+        memory_part = ("\n" + "\n".join(memory_blocks)) if memory_blocks else ""
         return f"{base_instruction}{memory_part}"
 
     def _build_live_function_declarations(

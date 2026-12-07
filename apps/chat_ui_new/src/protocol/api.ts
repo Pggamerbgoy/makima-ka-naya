@@ -1,6 +1,6 @@
 /**
  * Typed REST client for the Makima backend (makima/api/app.py).
- * All paths are relative; Vite proxies /api and /health to 127.0.0.1:8000 in dev.
+ * All paths are relative; Vite proxies /api and /health to 127.0.0.1:8080 (or MAKIMA_API_PORT) in dev.
  * Unwraps backend JSON envelopes ({ sessions }, { session }, { settings }, { connectors }, { tools }, { plugins }, { catalog }).
  * Spec: UI_SPEC.md section 7.
  */
@@ -109,6 +109,8 @@ export const api = {
   getSettings: async () => unwrap<UiSettings>(await request<unknown>('GET', '/api/settings'), 'settings'),
   saveSettings: async (patch: Partial<UiSettings>) =>
     unwrap<UiSettings>(await request<unknown>('POST', '/api/settings', patch), 'settings'),
+  resetSettings: async () =>
+    unwrap<UiSettings>(await request<unknown>('POST', '/api/settings/reset'), 'settings'),
 
   // Sessions. NOTE: created_at / updated_at are epoch SECONDS.
   listSessions: async () =>
@@ -197,4 +199,25 @@ export function resolveWsUrl(override?: string): string {
   if (override && /^wss?:\/\//.test(override)) return override;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${location.host}/ws`;
+}
+
+/** Resolve the voice WebSocket URL from `ws_url` override or same origin `/ws/voice`. */
+export function resolveVoiceWsUrl(override?: string): string {
+  const base = resolveWsUrl(override);
+  try {
+    const url = new URL(base);
+    const cleanPath = url.pathname.replace(/\/+$/, '');
+    if (cleanPath.endsWith('/ws/voice')) {
+      url.pathname = cleanPath;
+    } else if (cleanPath.endsWith('/ws')) {
+      url.pathname = `${cleanPath}/voice`;
+    } else {
+      url.pathname = `${cleanPath}/ws/voice`;
+    }
+    return url.toString();
+  } catch {
+    if (/\/ws\/voice\/?$/.test(base)) return base.replace(/\/+$/, '');
+    if (/\/ws\/?$/.test(base)) return base.replace(/\/ws\/?$/, '/ws/voice');
+    return `${base.replace(/\/+$/, '')}/ws/voice`;
+  }
 }

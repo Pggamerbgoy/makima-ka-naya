@@ -42,7 +42,7 @@ def _is_port_in_use(host: str, port: int) -> bool:
 def _wait_for_server(host: str, port: int, timeout: float = 25.0) -> bool:
     """Polls until the backend server is accepting connections."""
     start = time.monotonic()
-    print("[*] Starting Makima backend server (loading plugins & providers)...", end="", flush=True)
+    print("[*] Starting NEURIX AI backend server (loading plugins & providers)...", end="", flush=True)
     while time.monotonic() - start < timeout:
         if _is_port_in_use(host, port):
             print(" [OK] Ready!\n")
@@ -124,7 +124,7 @@ def run_desktop(
     _safe_reconfigure_streams()
     bind_host, connect_host, resolved_port = _resolve_desktop_endpoint(host=host, port=port)
     print("=" * 70)
-    print("[MAKIMA v2] — NATIVE DESKTOP APPLICATION")
+    print("[NEURIX AI] — NATIVE DESKTOP APPLICATION")
     print(f"• Backend URL: http://{connect_host}:{resolved_port}")
     print("• Desktop UI: Standalone Native Window")
     print("• Press [Ctrl + C] in this console to shut down.")
@@ -161,6 +161,9 @@ def run_desktop(
         ]
         sub_env = dict(os.environ)
         sub_env["PYTHONIOENCODING"] = "utf-8"
+        ui_dist_candidate = Path(__file__).resolve().parents[2] / "apps" / "chat_ui_new" / "dist"
+        if ui_dist_candidate.is_dir():
+            sub_env.setdefault("MAKIMA_UI_DIST_DIR", str(ui_dist_candidate))
         backend_proc = subprocess.Popen(backend_cmd, env=sub_env)
 
         # Attach Win32 Job Object so backend dies automatically if this launcher terminates
@@ -171,14 +174,14 @@ def run_desktop(
             pass
 
         if not _wait_for_server(connect_host, resolved_port, timeout=25.0):
-            print(f"[!] Error: Makima backend failed to start on http://{connect_host}:{resolved_port} within 25 seconds.")
+            print(f"[!] Error: NEURIX AI backend failed to start on http://{connect_host}:{resolved_port} within 25 seconds.")
             if backend_proc and backend_proc.poll() is not None:
                 print(f"Backend process exited early with code {backend_proc.returncode}.")
             if backend_proc:
                 backend_proc.terminate()
             return 1
     else:
-        print(f"[i] Connected to existing active Makima instance on port {resolved_port}.\n")
+        print(f"[i] Connected to existing active NEURIX AI instance on port {resolved_port}.\n")
 
     ui_url = f"http://{connect_host}:{resolved_port}"
 
@@ -188,7 +191,7 @@ def run_desktop(
             import webview
             print("[+] Launching via PyWebView native desktop window...")
             webview.create_window(
-                title="Makima v2",
+                title="NEURIX AI",
                 url=ui_url,
                 width=1280,
                 height=850,
@@ -227,7 +230,7 @@ def run_desktop(
                 time.sleep(1.2)
                 try:
                     from makima.tools.os.windows import focus_window
-                    focus_window(title_query="Makima")
+                    focus_window(title_query="NEURIX AI")
                 except Exception:
                     pass
             threading.Thread(target=_bring_to_front, daemon=True).start()
@@ -244,13 +247,13 @@ def run_desktop(
                 return 0
 
         # 4. Fallback to standard system browser
-        print("[+] Launching Makima in default system browser...")
+        print("[+] Launching NEURIX AI in default system browser...")
         webbrowser.open(ui_url)
         try:
             while True:
                 time.sleep(1)
         except KeyboardInterrupt:
-            print("\n[+] Makima desktop session closed.")
+            print("\n[+] NEURIX AI desktop session closed.")
             return 0
     finally:
         if backend_proc and backend_proc.poll() is None:

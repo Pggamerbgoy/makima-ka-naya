@@ -12,6 +12,7 @@ import { connection } from './connection';
 export interface RunState {
   taskId: string;
   sessionId?: string;
+  parentMessageId?: string;
   statusStage?: string;
   tool?: string;
   steps: ExecutionStep[];
@@ -49,6 +50,7 @@ export function runReducer(state: RunState | undefined, event: ServerEvent): Run
   const current: RunState = state ?? {
     taskId,
     sessionId: 'session_id' in event ? event.session_id : undefined,
+    parentMessageId: undefined,
     steps: [],
   };
 
@@ -209,6 +211,7 @@ export function runReducer(state: RunState | undefined, event: ServerEvent): Run
       return {
         ...current,
         error: event.message,
+        parentMessageId: event.parent_message_id ?? current.parentMessageId,
         reconnectedUnknown: false,
         steps: event.steps && event.steps.length > 0 ? event.steps : current.steps,
       };
@@ -218,6 +221,7 @@ export function runReducer(state: RunState | undefined, event: ServerEvent): Run
       return {
         ...current,
         cancelled: true,
+        parentMessageId: event.parent_message_id ?? current.parentMessageId,
         reconnectedUnknown: false,
         steps: event.steps && event.steps.length > 0 ? event.steps : current.steps,
       };
@@ -255,7 +259,10 @@ export const useRuns = create<RunsStore>((set, get) => ({
       activeTaskId: id,
       runs:
         id && sessionId
-          ? { ...state.runs, [id]: { taskId: id, sessionId, steps: [] } }
+          ? {
+              ...state.runs,
+              [id]: { taskId: id, sessionId, parentMessageId: undefined, steps: [] },
+            }
           : state.runs,
     })),
 

@@ -21,7 +21,12 @@ import { useRuns } from '../../state/runs';
 import { useSettings } from '../../state/settings';
 import { toast } from '../../components/toast';
 import { readAttachmentFiles, type StagedAttachment } from './attachments';
-import { clearDraftStorage, readDraftStorage, writeDraftStorage } from './composerDrafts';
+import {
+  clearDraftStorage,
+  purgeAllDraftStorage,
+  readDraftStorage,
+  writeDraftStorage,
+} from './composerDrafts';
 import { ComposerAttachmentBar } from './ComposerAttachmentBar';
 import { ComposerQueuedBanner } from './ComposerQueuedBanner';
 import { ComposerToolbar } from './ComposerToolbar';
@@ -34,10 +39,17 @@ export interface ComposerSendRequest {
   attachments?: AttachmentPayload[];
 }
 
+export interface ComposerOptionsSnapshot {
+  taskMode: 'fast_chat' | 'deep_reasoning';
+  thinkingMode: ThinkingMode;
+  backend?: string;
+}
+
 export interface ComposerProps {
   sessionId: string | null;
   onOptimisticSend?: (content: string, taskId: string, messageId: string, attachments?: AttachmentPayload[]) => void;
   onSend?: (req: ComposerSendRequest) => Promise<boolean | void> | boolean | void;
+  onOptionsChange?: (opts: ComposerOptionsSnapshot) => void;
 }
 
 interface QueuedMessage {
@@ -45,11 +57,13 @@ interface QueuedMessage {
   sessionId: string | null;
 }
 
-export function Composer({ sessionId, onOptimisticSend, onSend }: ComposerProps) {
+export function Composer({ sessionId, onOptimisticSend, onSend, onOptionsChange }: ComposerProps) {
   const defaultBackend = useSettings((s) => s.settings.active_backend);
+  const defaultThinkingMode = useSettings((s) => s.settings.thinking_mode);
+  const localPersistence = useSettings((s) => s.settings.local_session_persistence);
   const [content, setContent] = useState('');
   const [taskMode, setTaskMode] = useState<'fast_chat' | 'deep_reasoning'>('fast_chat');
-  const [thinkingMode, setThinkingMode] = useState<ThinkingMode>('auto');
+  const [thinkingMode, setThinkingMode] = useState<ThinkingMode>(defaultThinkingMode);
   const [selectedBackend, setSelectedBackend] = useState(defaultBackend);
   const [backends, setBackends] = useState<Backend[]>([]);
   const [attachments, setAttachments] = useState<StagedAttachment[]>([]);
@@ -59,6 +73,8 @@ export function Composer({ sessionId, onOptimisticSend, onSend }: ComposerProps)
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const prevSessionRef = useRef<string | null>(sessionId);
+  const onOptionsChangeRef = useRef(onOptionsChange);
+  onOptionsChangeRef.current = onOptionsChange;
 
   const activeTaskId = useRuns((s) => s.activeTaskId);
   const activeRun = useRuns((s) => (s.activeTaskId ? s.runs[s.activeTaskId] : null));
@@ -67,6 +83,24 @@ export function Composer({ sessionId, onOptimisticSend, onSend }: ComposerProps)
   useEffect(() => {
     setSelectedBackend(defaultBackend);
   }, [defaultBackend]);
+
+  useEffect(() => {
+    setThinkingMode(defaultThinkingMode);
+  }, [defaultThinkingMode]);
+
+  useEffect(() => {
+    onOptionsChangeRef.current?.({
+      taskMode,
+      thinkingMode,
+      backend: selectedBackend || undefined,
+    });
+  }, [taskMode, thinkingMode, selectedBackend]);
+
+  useEffect(() => {
+    if (!localPersistence) {
+      purgeAllDraftStorage();
+    }
+  }, [localPersistence]);
 
   useEffect(() => {
     let active = true;
@@ -97,7 +131,12 @@ export function Composer({ sessionId, onOptimisticSend, onSend }: ComposerProps)
       return;
     }
 
-    setContent(readDraftStorage(sessionId));
+    setContent(
+      readDraftStorage(
+        sessionId,
+        useSettings.getState().settings.local_session_persistence,
+      ),
+    );
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
   }, [sessionId]);
 
@@ -116,7 +155,7 @@ export function Composer({ sessionId, onOptimisticSend, onSend }: ComposerProps)
       el.style.height = 'auto';
       el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
     }
-    writeDraftStorage(sessionId, val);
+    writeDraftStorage(sessionId, val, localPersistence);
   }
 
   async function ingestFiles(files: FileList | File[]) {
@@ -230,10 +269,10 @@ export function Composer({ sessionId, onOptimisticSend, onSend }: ComposerProps)
         setTaskMode(next.req.taskMode);
         setThinkingMode(next.req.thinkingMode);
         setSelectedBackend(next.req.backend || defaultBackend);
-        writeDraftStorage(sessionId, next.req.content);
+        writeDraftStorage(sessionId, next.req.content, localPersistence);
       });
     }
-  }, [isRunning, queuedMessage, sessionId, activeRun?.cancelled]);
+  }, [isRunning, queuedMessage, sessionId, activeRun?.cancelled, localPersistence]);
 
   return (
     <div
@@ -266,14 +305,14 @@ export function Composer({ sessionId, onOptimisticSend, onSend }: ComposerProps)
       >
         <textarea
           id="chat-composer"
-          aria-label="Message Makima"
+          aria-label="Message NEURIX AI"
           ref={textareaRef}
           rows={1}
           value={content}
           onChange={handleContentChange}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
-          placeholder={isRunning ? 'Run in progress... Type to queue next message' : 'Message Makima...'}
+          placeholder={isRunning ? 'Run in progress... Type to queue next message' : 'Message NEURIX AI...'}
           className="w-full resize-none bg-transparent text-sm text-ink placeholder:text-ink-faint focus:outline-none min-h-[38px] max-h-[240px] overflow-y-auto leading-relaxed"
         />
 

@@ -34,7 +34,7 @@ def main() -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     print("=" * 70)
-    print("[MAKIMA v2] — 100% NATIVE APPLE DYNAMIC ISLAND INITIALIZED")
+    print("[NEURIX AI] — 100% NATIVE APPLE DYNAMIC ISLAND INITIALIZED")
     print("• Pure Windows Native (Zero Edge / Zero Chrome / True Hardware Transparency)")
     print("• Click the pill to toggle between IDLE and LISTENING modes.")
     print("• Click any color dot to change the sound-wave color (persists).")

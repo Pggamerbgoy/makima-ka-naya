@@ -266,6 +266,28 @@ class ParetoRouter:
         return False
 
     @staticmethod
+    def _prepare_provider_kwargs(
+        provider: BaseProvider,
+        candidate_tools: Optional[List[Dict[str, Any]]],
+        resumed_messages: List[Message],
+        base_kwargs: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Strip tool_choice/force_synthesis for Gemini when no tools or tool history exist."""
+        provider_kwargs = dict(base_kwargs)
+        adapter_name = str(getattr(getattr(provider, "config", None), "adapter", "") or "").strip().lower()
+        if (
+            not candidate_tools
+            and adapter_name == "gemini"
+            and not any(
+                m.role == "tool" or bool(getattr(m, "tool_calls", None))
+                for m in resumed_messages
+            )
+        ):
+            provider_kwargs.pop("tool_choice", None)
+            provider_kwargs.pop("force_synthesis", None)
+        return provider_kwargs
+
+    @staticmethod
     def _adapt_tools_for_provider(
         provider: BaseProvider,
         tools: Optional[List[Dict[str, Any]]],
@@ -298,6 +320,99 @@ class ParetoRouter:
             else:
                 adapted.append(schema)
         return adapted
+
+    @staticmethod
+    async def _emit_stream_text(on_chunk: Callable[[str], Any], text: str) -> None:
+        cb = on_chunk(text)
+        if inspect.isawaitable(cb):
+            await cb
+
+    @classmethod
+    async def _buffer_or_emit_delta(
+        cls,
+        delta: str,
+        *,
+        has_non_ws: bool,
+        pending_leading_ws: List[str],
+        accumulated_parts: List[str],
+        on_chunk: Callable[[str], Any],
+    ) -> bool:
+        if not has_non_ws and not delta.strip():
+            pending_leading_ws.append(delta)
+            return False
+        if not has_non_ws and pending_leading_ws:
+            ws_prefix = "".join(pending_leading_ws)
+            pending_leading_ws.clear()
+            accumulated_parts.append(ws_prefix)
+            await cls._emit_stream_text(on_chunk, ws_prefix)
+        accumulated_parts.append(delta)
+        await cls._emit_stream_text(on_chunk, delta)
+        return True
+
+    async def _consume_provider_stream(
+        self,
+        *,
+        provider: BaseProvider,
+        backend_name: str,
+        resumed_messages: List[Message],
+        system_prompt: Optional[str],
+        candidate_tools: Optional[List[Dict[str, Any]]],
+        temperature: float,
+        max_tokens: Optional[int],
+        provider_kwargs: Dict[str, Any],
+        on_chunk: Callable[[str], Any],
+        prefix_text: str,
+        accumulated_parts: List[str],
+        metrics: Optional[ProviderMetrics],
+        start_time: float,
+    ) -> ProviderResponse:
+        accumulated_reasoning: List[str] = []
+        accumulated_thought_parts: List[Dict[str, Any]] = []
+        accumulated_tool_calls: List[ToolCall] = []
+        pending_leading_ws: List[str] = []
+        has_non_ws = bool(prefix_text.strip())
+        last_finish = "stop"
+        stream_iter = provider.stream(
+            messages=resumed_messages,
+            system_prompt=system_prompt,
+            tools=candidate_tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **provider_kwargs,
+        )
+        if inspect.isawaitable(stream_iter):
+            stream_iter = await stream_iter
+        async for chunk in stream_iter:
+            if chunk.delta:
+                has_non_ws = await self._buffer_or_emit_delta(
+                    chunk.delta,
+                    has_non_ws=has_non_ws,
+                    pending_leading_ws=pending_leading_ws,
+                    accumulated_parts=accumulated_parts,
+                    on_chunk=on_chunk,
+                )
+            if getattr(chunk, "reasoning_delta", None):
+                accumulated_reasoning.append(chunk.reasoning_delta)
+            if getattr(chunk, "thought_parts", None):
+                accumulated_thought_parts.extend(chunk.thought_parts)
+            if chunk.tool_calls:
+                accumulated_tool_calls.extend(chunk.tool_calls)
+            if chunk.finish_reason:
+                last_finish = chunk.finish_reason
+        elapsed_ms = (time.monotonic() - start_time) * 1000.0
+        if metrics:
+            metrics.update_success(elapsed_ms)
+        full_content = prefix_text + "".join(accumulated_parts)
+        reasoning_joined = "".join(accumulated_reasoning)
+        return ProviderResponse(
+            content=full_content if full_content.strip() else None,
+            tool_calls=accumulated_tool_calls,
+            finish_reason="tool_calls" if accumulated_tool_calls else last_finish,
+            model=getattr(provider.config, "model", backend_name),
+            latency_ms=elapsed_ms,
+            reasoning_content=reasoning_joined or None,
+            thought_parts=accumulated_thought_parts or None,
+        )
 
     async def execute_with_fallback(
         self,
@@ -371,6 +486,15 @@ class ParetoRouter:
                 )
                 seen_names.add(b_name)
 
+        extra_available.sort(
+            key=lambda c: (
+                1 if c.failure_count > 0 else 0,
+                c.latency_tier_score,
+                int(round(c.ewma_ms / 50.0)),
+                c.cascade_rank,
+            )
+        )
+
         # If local Ollama was probed during initialize() and is offline (no local models found),
         # place extra available cloud backends BEFORE offline ollama so requests don't hit a closed port first.
         if self._initialized and not self._ollama_probed_models and task != "offline" and preferred_backend != "ollama":
@@ -393,7 +517,7 @@ class ParetoRouter:
         has_non_gemini_fallback = any(
             c.is_available
             and c.provider.is_available
-            and getattr(getattr(c.provider, "config", None), "adapter", "") != "gemini"
+            and str(getattr(getattr(c.provider, "config", None), "adapter", "") or "").strip().lower() != "gemini"
             for c in candidates
         )
 
@@ -410,7 +534,7 @@ class ParetoRouter:
             if (
                 has_unsigned_tc
                 and has_non_gemini_fallback
-                and getattr(getattr(provider, "config", None), "adapter", "") == "gemini"
+                and str(getattr(getattr(provider, "config", None), "adapter", "") or "").strip().lower() == "gemini"
                 and preferred_backend != backend_name
             ):
                 logger.debug(
@@ -447,53 +571,29 @@ class ParetoRouter:
                 resumed_messages = messages
 
             candidate_tools = self._adapt_tools_for_provider(provider, tools, tool_metadata)
+            provider_kwargs = self._prepare_provider_kwargs(
+                provider, candidate_tools, resumed_messages, kwargs
+            )
 
             try:
                 start_time = time.monotonic()
                 if on_chunk and hasattr(provider, "stream"):
+                    accumulated_parts: List[str] = []
                     try:
-                        accumulated_parts: List[str] = []
-                        accumulated_reasoning: List[str] = []
-                        accumulated_thought_parts: List[Dict[str, Any]] = []
-                        accumulated_tool_calls: List[ToolCall] = []
-                        last_finish = "stop"
-                        async for chunk in provider.stream(
-                            messages=resumed_messages,
+                        return await self._consume_provider_stream(
+                            provider=provider,
+                            backend_name=backend_name,
+                            resumed_messages=resumed_messages,
                             system_prompt=system_prompt,
-                            tools=candidate_tools,
+                            candidate_tools=candidate_tools,
                             temperature=temperature,
                             max_tokens=max_tokens,
-                            **kwargs,
-                        ):
-                            if chunk.delta:
-                                accumulated_parts.append(chunk.delta)
-                                cb = on_chunk(chunk.delta)
-                                if inspect.isawaitable(cb):
-                                    await cb
-                            if getattr(chunk, "reasoning_delta", None):
-                                accumulated_reasoning.append(chunk.reasoning_delta)
-                            if getattr(chunk, "thought_parts", None):
-                                accumulated_thought_parts.extend(chunk.thought_parts)
-                            if chunk.tool_calls:
-                                accumulated_tool_calls.extend(chunk.tool_calls)
-                            if chunk.finish_reason:
-                                last_finish = chunk.finish_reason
-                        elapsed_ms = (time.monotonic() - start_time) * 1000.0
-                        if metrics:
-                            metrics.update_success(elapsed_ms)
-                        continuation_text = "".join(accumulated_parts)
-                        full_content = prefix_text + continuation_text
-                        reasoning_joined = "".join(accumulated_reasoning)
-                        if not full_content and not accumulated_tool_calls and reasoning_joined.strip():
-                            full_content = reasoning_joined.strip()
-                        return ProviderResponse(
-                            content=full_content or None,
-                            tool_calls=accumulated_tool_calls,
-                            finish_reason="tool_calls" if accumulated_tool_calls else last_finish,
-                            model=getattr(provider.config, "model", backend_name),
-                            latency_ms=elapsed_ms,
-                            reasoning_content=reasoning_joined or None,
-                            thought_parts=accumulated_thought_parts or None,
+                            provider_kwargs=provider_kwargs,
+                            on_chunk=on_chunk,
+                            prefix_text=prefix_text,
+                            accumulated_parts=accumulated_parts,
+                            metrics=metrics,
+                            start_time=start_time,
                         )
                     except NotImplementedError:
                         pass
@@ -517,7 +617,7 @@ class ParetoRouter:
                     tools=candidate_tools,
                     temperature=temperature,
                     max_tokens=max_tokens,
-                    **kwargs,
+                    **provider_kwargs,
                 )
                 elapsed_ms = (time.monotonic() - start_time) * 1000.0
 
@@ -527,10 +627,10 @@ class ParetoRouter:
                 if prefix_text:
                     continuation_text = response.content or ""
                     if on_chunk and continuation_text:
-                        cb = on_chunk(continuation_text)
-                        if inspect.isawaitable(cb):
-                            await cb
+                        await self._emit_stream_text(on_chunk, continuation_text)
                     response.content = prefix_text + continuation_text
+                elif isinstance(response.content, str) and not response.content.strip():
+                    response.content = None
 
                 return response
 

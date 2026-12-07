@@ -174,6 +174,8 @@ def partition_system_prompt(system_prompt: Optional[str]) -> Tuple[str, str]:
         return prefix, suffix
 
     dynamic_markers = (
+        "<core_memory>",
+        "<core_memory\n",
         "<memory>",
         "<memory\n",
         "<skills>",
@@ -202,7 +204,7 @@ def partition_system_prompt(system_prompt: Optional[str]) -> Tuple[str, str]:
             return prefix, suffix
 
     # Direct marker search if no explicit '---' divider was used
-    for marker in ("<memory>", "<skills>", "<dynamic_context>", "<ephemeral_context>"):
+    for marker in ("<core_memory>", "<memory>", "<skills>", "<dynamic_context>", "<ephemeral_context>"):
         if marker in system_prompt:
             prefix, suffix = system_prompt.split(marker, 1)
             prefix = prefix.rstrip()

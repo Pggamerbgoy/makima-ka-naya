@@ -518,16 +518,19 @@ class ToolSelectionService:
         *,
         embedding_factory: Optional[Callable[[str], Any]] = None,
         intent_index_path: Optional[Path] = None,
+        vector_cache_path: Optional[Path] = None,
     ) -> None:
         self.config = config or self._load_config()
         self.embedding_factory = embedding_factory
         self._explicit_intent_index_path = intent_index_path
+        self._explicit_vector_cache_path = vector_cache_path
         self._embedder: Any = None
         self._lock = threading.RLock()
         self._catalog_signature: Optional[str] = None
         self._catalog_vectors: List[List[float]] = []
         self._catalog_texts: List[str] = []
         self._view_vectors: "OrderedDict[str, List[float]]" = OrderedDict()
+        self._vector_cache_loaded: bool = False
         self._bm25_signature: Optional[str] = None
         self._bm25_index: Optional[_CatalogBM25Index] = None
         self._intent_cache: Optional[Dict[str, Dict[str, Any]]] = None
@@ -752,6 +755,74 @@ class ToolSelectionService:
     def _vector_list(values: Iterable[Any]) -> List[List[float]]:
         return [[float(component) for component in vector] for vector in values]
 
+    def _resolve_vector_cache_paths(self) -> Optional[Tuple[Path, Path]]:
+        if self._explicit_vector_cache_path is not None:
+            npz_path = Path(self._explicit_vector_cache_path)
+            return npz_path, npz_path.with_suffix(".json")
+        # Keep mock-embedder unit tests completely isolated from global disk state.
+        if self.embedding_factory is not None:
+            return None
+        intent_path = self._resolve_intent_index_path()
+        base_dir = intent_path.parent if intent_path is not None else (Path.home() / ".makima" / "state")
+        return base_dir / "tool_view_vectors.npz", base_dir / "tool_view_vectors.json"
+
+    def _populate_view_vectors_from_archive(self, meta: Any, matrix: Any) -> None:
+        """Validate persisted vector metadata and hydrate up to 2048 LRU view vectors."""
+        if not isinstance(meta, dict) or meta.get("model") != str(self.config.embedding_model):
+            return
+        keys = meta.get("keys")
+        if not isinstance(keys, list) or not keys or getattr(matrix, "ndim", 0) != 2 or len(matrix) != len(keys):
+            return
+        for key, row in zip(keys[-2048:], matrix[-2048:]):
+            if isinstance(key, str) and key:
+                self._view_vectors[key] = [float(x) for x in row.tolist()]
+
+    def _load_vector_cache_once(self) -> None:
+        if self._vector_cache_loaded:
+            return
+        self._vector_cache_loaded = True
+        paths = self._resolve_vector_cache_paths()
+        if paths is None:
+            return
+        npz_path, meta_path = paths
+        if not npz_path.is_file() or not meta_path.is_file():
+            return
+        try:
+            import numpy as np
+
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            with np.load(npz_path, allow_pickle=False) as archive:
+                self._populate_view_vectors_from_archive(meta, archive["vectors"])
+        except Exception as exc:
+            logger.debug("Ignoring unreadable tool view vector cache at %s: %s", npz_path, exc)
+
+    def _save_vector_cache(self) -> None:
+        paths = self._resolve_vector_cache_paths()
+        if paths is None or not self._view_vectors:
+            return
+        npz_path, meta_path = paths
+        try:
+            import numpy as np
+
+            npz_path.parent.mkdir(parents=True, exist_ok=True)
+            entries = list(self._view_vectors.items())[-2048:]
+            keys = [k for k, _ in entries]
+            matrix = np.asarray([vec for _, vec in entries], dtype=np.float32)
+
+            tmp_npz = npz_path.with_name(f"{npz_path.stem}.tmp{npz_path.suffix}")
+            with open(tmp_npz, "wb") as handle:
+                np.savez(handle, vectors=matrix)
+            tmp_npz.replace(npz_path)
+
+            tmp_meta = meta_path.with_suffix(".json.tmp")
+            tmp_meta.write_text(
+                json.dumps({"model": str(self.config.embedding_model), "keys": keys}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp_meta.replace(meta_path)
+        except Exception as exc:
+            logger.debug("Failed to persist tool view vector cache at %s: %s", npz_path, exc)
+
     def _get_catalog_vectors(self, texts: List[str]) -> List[List[float]]:
         signature = hashlib.sha256(
             json.dumps(texts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -759,6 +830,7 @@ class ToolSelectionService:
         if signature == self._catalog_signature:
             return self._catalog_vectors
 
+        self._load_vector_cache_once()
         missing = list(dict.fromkeys(text for text in texts if text not in self._view_vectors))
         if missing:
             new_vectors = self._vector_list(self._get_embedder().embed(missing))
@@ -767,6 +839,7 @@ class ToolSelectionService:
                 self._view_vectors.move_to_end(key)
             while len(self._view_vectors) > 2048:
                 self._view_vectors.popitem(last=False)
+            self._save_vector_cache()
 
         vectors = [self._view_vectors[text] for text in texts]
         self._catalog_texts = list(texts)
@@ -870,6 +943,52 @@ class ToolSelectionService:
             self._bm25_signature = signature
         return self._bm25_index
 
+    def _build_per_tool_views(
+        self,
+        schemas: Sequence[Dict[str, Any]],
+        tool_metadata: Optional[Dict[str, Any]],
+    ) -> List[List[str]]:
+        intent_map = self._synthetic_intents_map(schemas)
+        if self.embedding_factory is not None:
+            return [
+                [_schema_text(schema, tool_metadata, intent_map.get(_schema_name(schema)))]
+                for schema in schemas
+            ]
+        return [
+            _schema_views(schema, tool_metadata, intent_map.get(_schema_name(schema)))
+            for schema in schemas
+        ]
+
+    def _warmup_sync(
+        self,
+        schemas: Sequence[Dict[str, Any]],
+        tool_metadata: Optional[Dict[str, Any]],
+    ) -> int:
+        with self._lock:
+            per_tool_views = self._build_per_tool_views(schemas, tool_metadata)
+            flat_texts = [text for views in per_tool_views for text in views]
+            self._get_embedder()
+            self._get_catalog_vectors(flat_texts)
+            if self.embedding_factory is None:
+                core_views = [_schema_core_views(schema, tool_metadata) for schema in schemas]
+                core_flat = [text for views in core_views for text in views]
+                self._get_catalog_bm25(core_views, core_flat)
+            return len(flat_texts)
+
+    async def warmup(
+        self,
+        schemas: Optional[List[Dict[str, Any]]],
+        tool_metadata: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Pre-warm embedder, persisted view vectors, and BM25 index off the critical path."""
+        if not schemas or self.embedding_factory is not None:
+            return 0
+        enabled = bool(getattr(self.config, "enabled", True))
+        maximum_candidates = max(1, int(getattr(self.config, "max_candidates", 32)))
+        if not enabled or len(schemas) <= maximum_candidates:
+            return 0
+        return await asyncio.to_thread(self._warmup_sync, list(schemas), tool_metadata)
+
     def _score_schemas(
         self,
         schemas: List[Dict[str, Any]],
@@ -879,17 +998,7 @@ class ToolSelectionService:
         use_lexical_hybrid: Optional[bool] = None,
     ) -> Tuple[List[List[float]], List[float]]:
         """Compute per-intent fused cosine+BM25 scores and max score per schema."""
-        intent_map = self._synthetic_intents_map(schemas)
-        if self.embedding_factory is not None:
-            per_tool_views = [
-                [_schema_text(schema, tool_metadata, intent_map.get(_schema_name(schema)))]
-                for schema in schemas
-            ]
-        else:
-            per_tool_views = [
-                _schema_views(schema, tool_metadata, intent_map.get(_schema_name(schema)))
-                for schema in schemas
-            ]
+        per_tool_views = self._build_per_tool_views(schemas, tool_metadata)
 
         flat_texts: List[str] = []
         tool_spans: List[Tuple[int, int]] = []

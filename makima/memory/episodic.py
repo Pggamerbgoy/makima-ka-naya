@@ -28,6 +28,123 @@ except ImportError:
     ToolCall = None  # type: ignore
 
 
+def _clone_or_setattr(obj: Any, **updates: Any) -> Any:
+    """Return a copy of a Pydantic model or update attributes in place."""
+    if hasattr(obj, "model_copy"):
+        return obj.model_copy(update=updates)
+    for k, v in updates.items():
+        setattr(obj, k, v)
+    return obj
+
+
+def _bind_group_tool_ids(repaired: List[Any], start_idx: int, synth_seq: int) -> int:
+    """Bind missing tool_call.id and tool_call_id within one assistant->tool group."""
+    msg = repaired[start_idx]
+    tcalls = list(getattr(msg, "tool_calls", None) or [])
+    end_idx = start_idx + 1
+    while end_idx < len(repaired) and repaired[end_idx].role == "tool":
+        end_idx += 1
+
+    group_indices = list(range(start_idx + 1, end_idx))
+    existing_ids = {str(getattr(tc, "id")) for tc in tcalls if getattr(tc, "id", None)}
+    orphan_tids = [
+        str(getattr(repaired[idx], "tool_call_id"))
+        for idx in group_indices
+        if getattr(repaired[idx], "tool_call_id", None)
+        and str(getattr(repaired[idx], "tool_call_id")) not in existing_ids
+    ]
+
+    new_tcalls = []
+    for tc in tcalls:
+        if not getattr(tc, "id", None):
+            if orphan_tids:
+                new_id = orphan_tids.pop(0)
+            else:
+                synth_seq += 1
+                new_id = f"repaired_call_{synth_seq}"
+            tc = _clone_or_setattr(tc, id=new_id)
+        new_tcalls.append(tc)
+    repaired[start_idx] = _clone_or_setattr(msg, tool_calls=new_tcalls)
+
+    matched_in_group = {
+        str(getattr(repaired[idx], "tool_call_id"))
+        for idx in group_indices
+        if getattr(repaired[idx], "tool_call_id", None)
+    }
+    unmatched_tc_ids = [
+        str(getattr(tc, "id"))
+        for tc in new_tcalls
+        if str(getattr(tc, "id")) not in matched_in_group
+    ]
+    for idx in group_indices:
+        if not getattr(repaired[idx], "tool_call_id", None) and unmatched_tc_ids:
+            repaired[idx] = _clone_or_setattr(repaired[idx], tool_call_id=unmatched_tc_ids.pop(0))
+    return end_idx
+
+
+def _filter_matched_tool_calls(tool_calls: List[Any], avail_tc: dict) -> List[Any]:
+    """Return tool calls that have remaining matched counts in avail_tc."""
+    kept: List[Any] = []
+    for tc in tool_calls:
+        cid = str(getattr(tc, "id", None) or "")
+        if cid and avail_tc.get(cid, 0) > 0:
+            avail_tc[cid] -= 1
+            kept.append(tc)
+    return kept
+
+
+def _prune_unpaired_tool_calls(repaired: List[Any]) -> List[Any]:
+    """Strip dangling unmatched tool_calls and orphaned tool results from a block."""
+    exp_counts = Counter(
+        str(getattr(tc, "id"))
+        for m in repaired
+        if m.role == "assistant"
+        for tc in (getattr(m, "tool_calls", None) or [])
+        if getattr(tc, "id", None)
+    )
+    res_counts = Counter(
+        str(getattr(m, "tool_call_id"))
+        for m in repaired
+        if m.role == "tool" and getattr(m, "tool_call_id", None)
+    )
+    if exp_counts == res_counts:
+        return repaired
+
+    avail_tc = {k: min(exp_counts[k], res_counts[k]) for k in exp_counts}
+    avail_res = dict(avail_tc)
+    cleaned: List[Any] = []
+    for m in repaired:
+        if m.role == "tool":
+            tid = str(getattr(m, "tool_call_id", None) or "")
+            if tid and avail_res.get(tid, 0) > 0:
+                avail_res[tid] -= 1
+                cleaned.append(m)
+        elif m.role == "assistant" and getattr(m, "tool_calls", None):
+            kept = _filter_matched_tool_calls(m.tool_calls, avail_tc)
+            if kept:
+                cleaned.append(_clone_or_setattr(m, tool_calls=kept))
+            elif (m.content or "").strip():
+                cleaned.append(_clone_or_setattr(m, tool_calls=None))
+        else:
+            cleaned.append(m)
+    return cleaned
+
+
+def _repair_turn_tool_pairs(block: List[Any]) -> List[Any]:
+    """Repair missing tool IDs and strip incomplete mid-turn tool pairs without losing user text."""
+    repaired: List[Any] = list(block)
+    idx = 0
+    synth_seq = 0
+    while idx < len(repaired):
+        msg = repaired[idx]
+        if msg.role == "assistant" and getattr(msg, "tool_calls", None):
+            idx = _bind_group_tool_ids(repaired, idx, synth_seq)
+            synth_seq += len(getattr(msg, "tool_calls", None) or ())
+        else:
+            idx += 1
+    return _prune_unpaired_tool_calls(repaired)
+
+
 class EpisodicMemory:
     """
     Asynchronous conversation store and episodic memory for Makima v2.
@@ -499,25 +616,6 @@ class EpisodicMemory:
                 thought_parts=meta.get("thought_parts"),
             )
 
-        def _has_complete_tool_pairs(block: List[Any]) -> bool:
-            expected_ids: List[str] = []
-            result_ids: List[str] = []
-            for msg in block:
-                if msg.role == "assistant" and getattr(msg, "tool_calls", None):
-                    for call in msg.tool_calls:
-                        call_id = getattr(call, "id", None)
-                        if not call_id:
-                            return False
-                        expected_ids.append(str(call_id))
-                elif msg.role == "tool":
-                    if not getattr(msg, "tool_call_id", None):
-                        return False
-                    result_ids.append(str(msg.tool_call_id))
-
-            if not expected_ids:
-                return not result_ids
-            return len(expected_ids) == len(result_ids) and Counter(expected_ids) == Counter(result_ids)
-
         conn = await self._get_conn()
         selected_turns_reverse: List[List[Any]] = []
         current_turn_reverse: List[Any] = []
@@ -563,12 +661,12 @@ class EpisodicMemory:
                 if message.role != "user":
                     continue
 
-                turn_block = list(reversed(current_turn_reverse))
+                raw_block = list(reversed(current_turn_reverse))
                 current_turn_reverse.clear()
 
-                # Old/incomplete persisted tool interactions are not safe model context.
-                if not _has_complete_tool_pairs(turn_block):
-                    logger.debug("Skipping incomplete tool-call history block in session %s", session_id)
+                turn_block = _repair_turn_tool_pairs(raw_block)
+                if not turn_block:
+                    logger.debug("Skipping empty repaired turn block in session %s", session_id)
                     continue
 
                 block_tokens = sum(_count_msg(msg) for msg in turn_block)
@@ -583,9 +681,18 @@ class EpisodicMemory:
             if stop_for_budget or len(rows) < fetch_limit:
                 break
 
-        # Anything left in current_turn_reverse is either an orphaned pre-user prefix or
-        # a turn cut by an explicit max_messages cap. Drop it instead of returning a
-        # partial turn or orphaned tool result.
+        # If the full session history fit without hitting a cap/budget, preserve valid pre-user
+        # non-tool messages (e.g. initial greeting) after stripping orphaned tool entries.
+        if current_turn_reverse and not stop_for_budget and max_messages is None:
+            trailing_block = _repair_turn_tool_pairs(list(reversed(current_turn_reverse)))
+            while trailing_block and trailing_block[0].role == "tool":
+                trailing_block.pop(0)
+            if trailing_block:
+                block_tokens = sum(_count_msg(msg) for msg in trailing_block)
+                if total_tokens + block_tokens <= max_tokens:
+                    selected_turns_reverse.append(trailing_block)
+                    total_tokens += block_tokens
+
         selected_turns_reverse.reverse()
         return [message for turn_block in selected_turns_reverse for message in turn_block]
 

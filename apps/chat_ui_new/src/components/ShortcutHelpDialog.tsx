@@ -22,7 +22,7 @@ export function ShortcutHelpDialog({ open, onClose }: ShortcutHelpDialogProps) {
     <Dialog open={open} onClose={onClose} title="Keyboard Shortcuts">
       <div className="space-y-2.5 p-1 text-xs">
         <p className="text-ink-dim mb-3">
-          Boost your productivity using global keyboard shortcuts across Makima workbench.
+          Boost your productivity using global keyboard shortcuts across NEURIX AI workbench.
         </p>
         <div className="divide-y divide-line/60">
           {SHORTCUTS.map((s, idx) => (

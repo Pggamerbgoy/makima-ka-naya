@@ -511,7 +511,7 @@ class InboxManager:
             show_desktop_notification(
                 title=title,
                 message=body,
-                buttons=["Open in Makima", "Dismiss"],
+                buttons=["Open in NEURIX AI", "Dismiss"],
                 wait=False,
             )
             logger.info("Dispatched proactive priority desktop toast for message %s from %s", msg.id, display_sender)

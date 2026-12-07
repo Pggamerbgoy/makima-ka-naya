@@ -63,7 +63,7 @@ export function Gallery() {
 
       <header className="border-b border-line pb-4 flex items-center justify-between">
         <div>
-          <h1 className="text-xl font-bold">Makima UI Dev Gallery</h1>
+          <h1 className="text-xl font-bold">NEURIX AI UI Dev Gallery</h1>
           <p className="text-xs text-ink-dim mt-1">
             Foundation components showcase across all states. View at{' '}
             <code className="text-accent font-mono">?dev</code>.
@@ -331,10 +331,10 @@ export function Gallery() {
         </h2>
         <CodeBlock
           language="typescript"
-          code={`// Makima Typed WebSocket Dispatch\nexport function sendFrame(frame: UserMessageFrame) {\n  ws.send(JSON.stringify({ ...frame, session_id: activeSessionId }));\n}`}
+          code={`// NEURIX AI Typed WebSocket Dispatch\nexport function sendFrame(frame: UserMessageFrame) {\n  ws.send(JSON.stringify({ ...frame, session_id: activeSessionId }));\n}`}
         />
         <div className="p-3 bg-panel border border-line rounded-md">
-          <Markdown content="Makima agent core initialized. Safety guards verified with zero dangerouslySetInnerHTML usage." />
+          <Markdown content="NEURIX AI agent core initialized. Safety guards verified with zero dangerouslySetInnerHTML usage." />
         </div>
       </section>
 

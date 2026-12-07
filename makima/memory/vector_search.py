@@ -240,7 +240,75 @@ class VectorSearchEngine:
             )
 
         conn.commit()
+        self._reconcile_embedding_model(conn)
         self._conn = conn
+
+    def _reconcile_embedding_model(self, conn: sqlite3.Connection) -> None:
+        """Re-index stored documents automatically when the configured embedding model changes."""
+        conn.execute("CREATE TABLE IF NOT EXISTS meta_kv (key TEXT PRIMARY KEY, value TEXT);")
+        row = conn.execute("SELECT value FROM meta_kv WHERE key = 'embedding_model'").fetchone()
+        prev_model = str(row["value"]) if row and row["value"] is not None else None
+        if prev_model == self.model_name:
+            conn.commit()
+            return
+
+        docs = conn.execute(
+            "SELECT doc_id, text, metadata FROM doc_metadata ORDER BY doc_id"
+        ).fetchall()
+        if docs:
+            try:
+                for offset in range(0, len(docs), 64):
+                    batch = docs[offset : offset + 64]
+                    vectors = self._embed([str(d["text"]) for d in batch])
+                    for d, vec in zip(batch, vectors):
+                        encoded_json = json.dumps(vec)
+                        conn.execute(
+                            "UPDATE doc_metadata SET embedding_json = ? WHERE doc_id = ?",
+                            (encoded_json, d["doc_id"]),
+                        )
+                        if _HAS_SQLITE_VEC:
+                            conn.execute(
+                                f"DELETE FROM {self._vector_table} WHERE doc_id = ?",
+                                (d["doc_id"],),
+                            )
+                            conn.execute(
+                                f"INSERT INTO {self._vector_table}(doc_id, embedding) VALUES (?, ?)",
+                                (d["doc_id"], _encode_vector(vec)),
+                            )
+                if not _HAS_SQLITE_VEC:
+                    self._fallback_docs = [
+                        {
+                            "id": r["doc_id"],
+                            "text": r["text"],
+                            "vector": json.loads(r["embedding_json"]) if r["embedding_json"] else [],
+                            "metadata": json.loads(r["metadata"]) if r["metadata"] else None,
+                        }
+                        for r in conn.execute(
+                            "SELECT doc_id, text, metadata, embedding_json FROM doc_metadata;"
+                        ).fetchall()
+                        if r["embedding_json"]
+                    ]
+                logger.info(
+                    "Re-indexed %d vector document(s) for embedding model '%s' (previous: '%s')",
+                    len(docs),
+                    self.model_name,
+                    prev_model or "unset",
+                )
+            except Exception:
+                conn.rollback()
+                logger.warning(
+                    "Vector re-indexing failed on embedding model switch (%s -> %s); retaining existing index",
+                    prev_model or "unset",
+                    self.model_name,
+                    exc_info=True,
+                )
+                return
+
+        conn.execute(
+            "INSERT OR REPLACE INTO meta_kv (key, value) VALUES ('embedding_model', ?);",
+            (self.model_name,),
+        )
+        conn.commit()
 
     async def connect(self) -> None:
         """Opens the SQLite connection and sets up the vec0 virtual table off the main event loop."""

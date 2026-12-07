@@ -348,8 +348,8 @@ class GeminiLiveSession:
         )
 
         context_window_compression = types.ContextWindowCompressionConfig(
-            trigger_tokens=8192,
-            sliding_window=types.SlidingWindow(target_tokens=4096),
+            trigger_tokens=32768,
+            sliding_window=types.SlidingWindow(target_tokens=16384),
         ) if hasattr(types, "ContextWindowCompressionConfig") else None
 
         config_values: Dict[str, Any] = dict(

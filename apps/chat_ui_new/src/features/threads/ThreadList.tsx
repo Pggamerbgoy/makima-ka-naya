@@ -229,7 +229,7 @@ export function ThreadList() {
         {!loading && !searching && !searchError && !error && allSessions.length === 0 && !searchQuery && (
           <EmptyState
             title="No conversations yet"
-            description="Start a new chat to interact with Makima tools and agents."
+            description="Start a new chat to interact with NEURIX AI tools and agents."
             action={
               <Button variant="secondary" size="sm" onClick={handleNewChat}>
                 <Plus size={13} />

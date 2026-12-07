@@ -19,9 +19,7 @@ from makima.provider.adapters.base import ProviderResponse
 from makima.runtime import (
     build_engine,
     build_registry,
-    filter_poisoned_history,
-    load_session_messages,
-    rehydrate_session_store_messages,
+    rehydrate_combined_session_history,
 )
 from makima.tools.registry import ToolRegistry
 from makima.tools.selection import ToolExecutionGateway, classify_tool_risk
@@ -198,35 +196,30 @@ async def websocket_bridge(websocket: WebSocket) -> None:
         if session_store:
             session_store.add_message(current_session_id, user_message_id, "user", content, metadata={"operation": payload.get("operation", "send")})
 
-        session_messages = None
+        ui_cfg = getattr(websocket.app.state, "ui_settings", {}) or {}
+        active_task = payload.get("task", "fast_chat")
+        raw_backend = payload.get("backend") or payload.get("provider") or ui_cfg.get("active_backend") or None
+        preferred_backend = (
+            str(raw_backend).strip()
+            if raw_backend and str(raw_backend).strip().lower() != "auto"
+            else None
+        )
 
-        # 1. Primary: Rehydrate rich history (with tool calls and tool results) from EpisodicMemory
-        if engine and engine.episodic_memory is not None and current_session_id:
-            try:
-                episodic_msgs = await load_session_messages(
-                    engine=engine,
-                    session_id=current_session_id,
-                    current_prompt=content,
-                )
-                if episodic_msgs:
-                    filtered_msgs = filter_poisoned_history(episodic_msgs)
-                    if filtered_msgs and filtered_msgs[-1].role == "user" and filtered_msgs[-1].content == content:
-                        filtered_msgs.pop()
-                    session_messages = filtered_msgs
-            except Exception as e:
-                logger.debug("Episodic history load in ws.py skipped: %s", e)
-
-        # 2. Fallback: If EpisodicMemory had no entries or failed, rehydrate from SessionStore
-        if session_messages is None and session_store:
-            stored = session_store.get_session(current_session_id)
-            if stored:
-                session_messages = rehydrate_session_store_messages(
-                    stored.get("messages", []),
-                    allowed_roles=("user", "assistant"),
-                    strip_empty=True,
-                )
-                if session_messages and session_messages[-1].role == "user" and session_messages[-1].content == content:
-                    session_messages.pop()
+        try:
+            session_messages = await rehydrate_combined_session_history(
+                engine=engine,
+                session_store=session_store,
+                session_id=current_session_id or None,
+                current_prompt=content,
+                active_task=active_task,
+                preferred_backend=preferred_backend,
+                tool_schemas=execution_gateway.get_schemas(),
+                exclude_message_ids={user_message_id},
+                strip_empty_store=True,
+            )
+        except Exception as rehydrate_exc:
+            logger.warning("Combined session history rehydration failed for '%s': %s", current_session_id, rehydrate_exc)
+            session_messages = []
 
         await send({"type": "status", "stage": "planning", "session_id": current_session_id, "message_id": user_message_id}, current_task_id)
 
@@ -382,7 +375,24 @@ async def websocket_bridge(websocket: WebSocket) -> None:
                 }, current_task_id)
             return result
 
+        turn_emitted_status = False
+        turn_has_streamed = False
+        needs_turn_break = False
+
+        async def ws_on_chunk(delta: str) -> None:
+            nonlocal turn_emitted_status, turn_has_streamed, needs_turn_break
+            if not delta:
+                return
+            out_delta = f"\n\n{delta}" if needs_turn_break else delta
+            needs_turn_break = False
+            turn_has_streamed = True
+            if not turn_emitted_status:
+                turn_emitted_status = True
+                await send({"type": "status", "stage": "generating_response", "session_id": current_session_id}, current_task_id)
+            await send({"type": "chunk", "delta": out_delta, "session_id": current_session_id}, current_task_id)
+
         async def on_turn_end(turn: int, response: ProviderResponse) -> None:
+            nonlocal turn_emitted_status, turn_has_streamed, needs_turn_break
             if response.tool_calls and response.content and response.content.strip():
                 content_text = response.content.strip()
                 executed_steps.append({
@@ -399,11 +409,14 @@ async def websocket_bridge(websocket: WebSocket) -> None:
                     "turn": turn,
                     "session_id": current_session_id,
                 }, current_task_id)
+            if response.tool_calls and turn_has_streamed:
+                needs_turn_break = True
+            turn_emitted_status = False
+            turn_has_streamed = False
             stage = "dispatching_tools" if response.tool_calls else "generating_response"
             await send({"type": "status", "stage": stage, "turn": turn}, current_task_id)
 
         try:
-            ui_cfg = getattr(websocket.app.state, "ui_settings", {}) or {}
             thinking_mode = payload.get("thinking_mode") or ui_cfg.get("thinking_mode")
             resolved_temp = payload.get("temperature")
             if resolved_temp is None:
@@ -414,16 +427,18 @@ async def websocket_bridge(websocket: WebSocket) -> None:
             result = await engine.run(
                 prompt=content,
                 messages=session_messages,
-                system_prompt=payload.get("system_prompt"),
+                system_prompt=payload.get("system_prompt") or ui_cfg.get("system_prompt") or None,
                 tools=execution_gateway,
                 tool_executor=ws_tool_executor,
-                task=payload.get("task", "fast_chat"),
+                task=active_task,
                 temperature=resolved_temp,
                 max_turns=payload.get("max_turns"),
-                preferred_backend=payload.get("backend") or payload.get("provider"),
+                preferred_backend=preferred_backend,
                 on_turn_end=on_turn_end,
+                on_chunk=ws_on_chunk,
                 session_id=current_session_id or None,
                 thinking_mode=thinking_mode,
+                history_preloaded=bool(session_messages),
             )
             await send({
                 "type": "message", "content": result.content, "model": result.model_used,
@@ -466,7 +481,11 @@ async def websocket_bridge(websocket: WebSocket) -> None:
                         "assistant",
                         "Task cancelled.",
                         parent_message_id=user_message_id,
-                        metadata={"cancelled": True, "steps": executed_steps},
+                        metadata={
+                            "cancelled": True,
+                            "tool_trace": executed_tool_trace[:12],
+                            "steps": executed_steps,
+                        },
                     )
                 await send({"type": "task_cancelled", "reason": "cancelled_by_client", "steps": executed_steps}, current_task_id)
                 await send({"type": "status", "stage": "cancelled"}, current_task_id)
@@ -483,9 +502,13 @@ async def websocket_bridge(websocket: WebSocket) -> None:
                     current_session_id,
                     f"assistant_{current_task_id}",
                     "assistant",
-                    "Makima could not complete this task.",
+                    "NEURIX AI could not complete this task.",
                     parent_message_id=user_message_id,
-                    metadata={"error": type(run_exc).__name__, "steps": executed_steps},
+                    metadata={
+                        "error": type(run_exc).__name__,
+                        "tool_trace": executed_tool_trace[:12],
+                        "steps": executed_steps,
+                    },
                 )
             await send({"type": "error", "message": str(run_exc), "steps": executed_steps, "session_id": current_session_id, "message_id": f"assistant_{current_task_id}"}, current_task_id)
             await send({"type": "status", "stage": "error"}, current_task_id)

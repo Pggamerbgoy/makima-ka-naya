@@ -38,12 +38,13 @@ Makima uses **Pydantic Settings (`MakimaSettings(BaseSettings)`)** backed by YAM
 Central composition root used identically by the CLI, FastAPI server, and messaging adapters:
 - **`build_registry()`**: Constructs `ToolRegistry` and triggers auto-discovery across `makima.tools`.
 - **`build_engine(settings=None, registry=None) -> HermesAgentEngine`**: Wires `ParetoRouter`, `CoreMemoryStore`, `EpisodicMemory`, optional `VectorSearchEngine`, hybrid memory tools, `SleepTimeConsolidator`, `SkillsLoader`, `Guardrails`, and `ContextCompressor`. `StateMemory` remains as an engine fallback/compatibility service.
-- **`load_session_messages(engine, session_id, limit=None, max_tokens=None, current_prompt=None)`**: Queries `EpisodicMemory.get_recent_messages()` with a dynamic token budget tailored to the active model's context window while preserving atomic assistant tool-call / tool-result pairs.
+- **`load_session_messages(engine, session_id, limit=None, max_tokens=None, current_prompt=None, active_task="fast_chat", preferred_backend=None, tool_schemas=None)`**: Flushes any pending `EpisodicMemory` writes via `engine.flush_session_persistence(timeout=10.0)`, then queries `EpisodicMemory.get_recent_messages()` bounded by the active backend's dynamic token budget.
+- **`merge_session_store_missing_turns()` & `rehydrate_combined_session_history()`**: Unified rehydration pipeline (shared by WebSocket `/ws` and REST `POST /api/chat`) combining rich `EpisodicMemory` traces with synchronous `SessionStore` history, folding `[System Telemetry: ...]` onto `assistant` turns (no orphan `role="system"` turns for Gemini), excluding in-flight `user_message_id` cleanly, preserving tool-only & cancelled `SessionStore` `tool_trace[:12]` metadata before `strip_empty` checks, and retaining user context on poisoned turns via `POISON_RECOVERY_PLACEHOLDER` (`filter_poisoned_history()`, canonical in `makima/core/context.py` and re-exported in `makima/runtime.py`, instead of dropping user messages or merging adjacent bare user turns). WebSocket `/ws`, REST `/api/chat`, and CLI only set `history_preloaded=True` when history was actually loaded (or an explicit `messages` list was passed), allowing `HermesAgentEngine.run()`'s `EpisodicMemory` fallback to recover safely when rehydration returns empty or raises.
 - **`build_plugin_manager(settings=None)`**: Resolves `_resolve_plugins_dir()` (`~/.makima/plugins`) and instantiates `PluginManager`.
 
 ### 2.2 CLI (`makima/cli/main.py`)
 Implements `argparse` entrypoints under the installed `makima` script (`pyproject.toml` -> `makima.cli.main:cli_main`):
-- **`makima chat`**: Rich interactive REPL with slash-style colon commands (`:quit`, `:clear`, `:backend`, `:tools`, `:status`, `:reset`, `:help`). Wraps tool execution in `ToolExecutionGateway(..., approval_policy="fail_closed")` backed by an interactive CLI approval callback for destructive operations.
+- **`makima chat`**: Rich interactive REPL with slash-style colon commands (`:quit`, `:clear`, `:backend`, `:tools`, `:status`, `:reset`, `:help`). Supports persistent cross-run conversation history via `--session <id>` (`-s`) and `--continue` (`-c`), preloading `EpisodicMemory` turns before execution and awaiting `engine.flush_session_persistence()` before `asyncio.run()` exit. Wraps tool execution in `ToolExecutionGateway(..., approval_policy="fail_closed")` backed by an interactive CLI approval callback for destructive operations.
 - **`makima tools list`**: Renders registered tools, categories, and risk/approval status.
 - **`makima gateway run`**: Starts `GatewayDaemon` along with configured platform adapters and Sentinel daemons.
 - **`makima status`**: Prints provider health, circuit breaker states, and hardware telemetry.
@@ -86,14 +87,16 @@ flowchart TD
 ```
 
 ### Key Architectural Invariants in `HermesAgentEngine`
-1. **Static KV-Cache Prefix Preservation**:
-   - The system prompt prefix remains immutable across turns.
+1. **Static KV-Cache Prefix Preservation & Custom Instruction Composition**:
+   - `HermesAgentEngine._compose_system_prompt()` preserves `DEFAULT_SYSTEM_PROMPT` at Byte 0 and appends user-provided custom instructions inside `<user_custom_instructions>...</user_custom_instructions>` (before `---\n\n<core_memory>` / `<skills>`) unless `replace_system_prompt=True` is explicitly set (used by isolated harnesses such as `MakimaOSWorldAgent`).
    - Time-varying state (`<runtime_context>` via `_get_runtime_context_block()`), `<active_browser_state>`, and (whenever semantic selection narrows the catalog while `discover_tools` is exposed) the compact auto-generated `<available_tool_directory>` are attached **transiently** to shallow message copies via `_attach_transient_turn_suffixes()`—never persisted into conversation history.
 2. **Bounded Core Memory & On-Demand Recall**:
    - When configured, `CoreMemoryStore.format_prompt_injection()` supplies the bounded `<core_memory>` prefix. `StateMemory` is a compatibility fallback only. Historical facts and chats are retrieved through `search_memory`; vector chunks are not automatically injected on every turn.
    - Matching `SkillsLoader` context remains task-specific. Vector retrieval happens on explicit memory search or background consolidation, not as unconditional prompt enrichment.
-3. **Model-Aware Context Budgeting**:
-   - `_resolve_model_and_context_limit()` + `_calculate_history_token_budget()` dynamically compute available history capacity from the active backend's configured `context_window`.
+3. **Model-Aware Context Budgeting, Safe Fallback & Synchronous Persistence**:
+   - `_resolve_model_and_context_limit()` (default `active_task="fast_chat"`, with direct `router._providers` lookup for `preferred_backend` even outside the `fast_chat` cascade) + `_calculate_history_token_budget()` dynamically compute available history capacity from the active backend's configured `context_limit` (1M `gemini`, 131K `nvidia_nim`, 128K `groq`, 64K `openrouter_free`), including Turn-1 `ContextCompressor` threshold checks.
+   - When `history_preloaded` is `False` and `messages` is empty, `HermesAgentEngine.run()` loads budgeted turns from `EpisodicMemory` and filters poisoned assistant stubs via `filter_poisoned_history()` so fallback callers (including messaging gateways and failed rehydration paths) never re-inject raw failure/cancellation stubs.
+   - `HermesAgentEngine.run()` persists completed, synthesized, and `max_turns`-cutoff turns inline via `await self._persist_turns_now(..., timeout=10.0)` before returning (eliminating background SQLite write/read races on immediate follow-up messages), while retaining per-session task tracking in `_persist_tasks_by_session` (`_schedule_persist_turns()` / `flush_session_persistence(..., timeout=10.0)`) and persisting `reasoning_content` + `thought_parts` so Gemini `thought_signature`s survive reloads cleanly.
 4. **Tool Security, Discovery Hydration & Result Normalization**:
    - `_strip_spoofed_tool_traces()` prevents prompt-injected fake tool execution logs in user input.
    - `_resolve_allowed_tool_name()` canonicalizes tool aliases and restricts execution strictly to tools exposed in the current turn's active schema set (`allowed_tool_names`).
@@ -104,13 +107,15 @@ flowchart TD
    - Tool calls flagged `parallel_safe=True` run concurrently under an `asyncio.Semaphore` in a single batch; mutating, UI, or stateful calls execute sequentially in order.
 6. **Three-Mode Inline Loop Detector**:
    - Detects `consecutive_identical_batches >= 3`, cumulative call `count >= 3`, and 2-step `A -> B -> A -> B` ping-pong oscillation, breaking infinite loops without relying on any removed external module.
-7. **Reasoning Budget & Temperature Clamping**:
+7. **Reasoning Budget (`thinking_mode="auto"` default) & Temperature Clamping**:
+   - `HermesAgentEngine.run()` defaults `thinking_mode` to `"auto"` (enabling thinking automatically for `deep_reasoning` tasks or explicit reasoning prompts while avoiding unnecessary CoT latency on routine gateway/CLI/chat calls).
    - When tools are active, `temperature` is clamped to `0.0` for deterministic tool arguments.
    - `REASONING_MIN_MAX_TOKENS = 4096` prevents thinking-capable models from truncating before emitting final text or tool JSON.
 8. **Asyncio GC Protection & Sleep-Time Work**:
    - Post-turn raw history writes and per-session idle debounce workers are held by `self.create_background_task()` in `self._background_tasks`. Consolidation summarizes eligible turns into bounded blocks, durable facts, and optional vector episode digests. Production wiring disables `ImplicitPreferenceLearner` when `CoreMemoryStore` is active.
-9. **Forced Synthesis on `max_turns`**:
-   - Reaching `max_turns` triggers a final tool-less `force_synthesis` call so the user still receives an actionable summary instead of a dead stop. Also runs `_extract_suggestions()` and `_sanitize_degenerate_post_tool_greeting()`.
+9. **Forced Synthesis on `max_turns` & Live Streaming**:
+   - Reaching `max_turns` triggers a final tool-less `force_synthesis` call so the user still receives an actionable summary instead of a dead stop. Also runs `_extract_suggestions()` and `_sanitize_degenerate_post_tool_greeting()` (with `is_trivial_greeting()` recognizing `NEURIX AI` greeting variants).
+   - `engine.run(..., on_chunk=...)` forwards real-time response deltas from `ParetoRouter.execute_with_fallback()` across both active tool turns and final `force_synthesis` passes.
 
 ---
 
@@ -119,8 +124,8 @@ flowchart TD
 | Component | Behavior & Parameters |
 | :--- | :--- |
 | **`TokenCounter`** | Prefers `tiktoken` (`o200k_base` -> `cl100k_base`) and degrades smoothly to character-ratio heuristic if encodings are unavailable. Counts role, content, reasoning fields, and serialized tool calls. |
-| **`ContextCompressor`** | Default limit `DEFAULT_MAX_TOKENS = 286_000`, trigger ratio `threshold_ratio = 0.85`, preserves `head_turns = 2` and `tail_turns = 8`. |
-| **Algorithm** | 1. Checks total tokens against `max_tokens * 0.85`.<br/>2. `_clamp_large_message()` scales down single oversized tool/text payloads proportionally.<br/>3. Slices conversation on **atomic turn boundaries** (assistant `tool_calls` and their matching `tool` role responses are never split apart).<br/>4. `_summarize_middle_turns()` compacts middle turns while keeping head anchor + recent tail intact.<br/>5. If still over budget, performs progressive tail shrinking while preserving tool-pair validity. |
+| **`ContextCompressor`** | Default limit `DEFAULT_MAX_TOKENS = 286_000`, trigger ratio `threshold_ratio = 0.85`, preserves `head_turns = 2`, `tail_turns = 8`, and optional `min_tail_user_turns` (`0` default for unit callers, `4` in `HermesAgentEngine`) with safe fallback if fewer user turns exist in tool-heavy histories. `get_model_context_limit()` covers `gemini`/`flash` (1M), `nvidia_nim`/`nemotron` (131K), `groq`/`gpt-oss`/`llama-3.3` (128K), and `openrouter_free` (64K). |
+| **Algorithm** | 1. Checks total tokens against resolved `max_tokens * 0.85`.<br/>2. `_clamp_large_message()` scales down single oversized tool/text payloads proportionally.<br/>3. `_prepare_compression_slices()` slices conversation on **atomic turn boundaries** while respecting `min_tail_user_turns` so tool chains do not starve recent user turns.<br/>4. `compress_async()` uses `router.execute_with_fallback(task="fast_chat")` semantic summarization (`_summarize_middle_with_llm()`) to preserve decisions, paths, and IDs, falling back instantaneously to `_summarize_middle_turns()` on offline/error paths.<br/>5. If still over budget, performs progressive tail shrinking while preserving tool-pair validity. |
 
 ---
 
@@ -143,4 +148,4 @@ flowchart TD
 - **Structured Telemetry (`makima/core/telemetry.py`)**:
   - Maintains an in-memory ring buffer (`collections.deque(maxlen=500)`), appends daily rotated UTC JSONL logs (`telemetry_YYYY-MM-DD.jsonl`), runs `redact_telemetry_data()` on every event before persistence, and tracks async flushes in `_background_tasks`.
 - **System Prompting (`makima/core/prompts.py` & `makima/core/tool_selection_policy.py`)**:
-  - `DEFAULT_HERMES_SYSTEM_PROMPT` uses a consolidated cross-provider XML hierarchy (`<identity>`, `<operating_authority_and_boundaries>` defining Tier 1/2/3 authority, explicit preference override, `discover_tools` self-healing fallback, and primitive-composition fallback when no 1:1 tool exists, `<agent_loop_and_context_gathering>` with `Parallel Tool Affordance`, `<runtime_protocol_and_grounding>`, `<memory_governance>`, `<web_verification_and_ecommerce>`, `<media_desktop_and_engineering>` clarifying `execute_command` as the composable primitive for binary/archive/hash/scripted transforms while keeping UTF-8 file tools for direct text edits, `<security_and_temporal_grounding>` housing `<untrusted_content_fencing>` and `<runtime_context_rules>`, few-shot `<calibration_examples>`, and `<output_and_platform_adaptation>` restricting ```` ```suggestions ```` strictly to Local React Chat UI replies), written under the **Yukino Yukinoshita** persona and appending `TOOL_SELECTION_GUIDANCE` (including the **Compound Goal Composition** directive) at module load.
+  - `DEFAULT_HERMES_SYSTEM_PROMPT` uses a consolidated cross-provider XML hierarchy (`<identity>`, `<operating_authority_and_boundaries>` defining Tier 1/2/3 authority, explicit preference override, `discover_tools` self-healing fallback, and primitive-composition fallback when no 1:1 tool exists, `<agent_loop_and_context_gathering>` with `Parallel Tool Affordance`, `<runtime_protocol_and_grounding>`, `<memory_governance>`, `<web_verification_and_ecommerce>`, `<media_desktop_and_engineering>` clarifying `execute_command` as the composable primitive for binary/archive/hash/scripted transforms while keeping UTF-8 file tools for direct text edits, `<security_and_temporal_grounding>` housing `<untrusted_content_fencing>` and `<runtime_context_rules>`, few-shot `<calibration_examples>`, and `<output_and_platform_adaptation>` restricting ```` ```suggestions ```` strictly to Local React Chat UI replies), written under the **NEURIX AI** persona and appending `TOOL_SELECTION_GUIDANCE` (including the **Compound Goal Composition** directive) at module load.

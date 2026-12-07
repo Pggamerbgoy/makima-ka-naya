@@ -66,7 +66,7 @@ def resolve_brain_url(override_url: Optional[str] = None) -> str:
 # -----------------------------------------------------------------------------
 
 class AppConfig(BaseModel):
-    name: str = "Makima"
+    name: str = "NEURIX AI"
     version: str = "2.0.0"
     env: str = "development"
     data_dir: str = "~/.makima"
@@ -128,12 +128,19 @@ class ProvidersConfig(BaseModel):
     default: str = "auto"
     circuit_breaker: CircuitBreakerConfig = Field(default_factory=CircuitBreakerConfig)
     cascades: Dict[str, List[str]] = Field(default_factory=lambda: {
-        "fast_chat": ["groq", "gemini", "openrouter_free", "ollama"],
+        "fast_chat": ["gemini", "groq", "openrouter_free", "ollama"],
         "code": ["ollama", "groq", "openrouter_free", "gemini"],
         "deep_reasoning": ["gemini", "openrouter_free", "ollama"],
         "vision": ["gemini"],
         "voice": ["gemini_live"],
         "offline": ["ollama"],
+        "osworld": [
+            "alibaba_qwen_flash",
+            "alibaba_qwen_omni_plus",
+            "openrouter_free",
+            "groq",
+            "ollama",
+        ],
     })
     backends: Dict[str, BackendConfig] = Field(default_factory=dict)
 
@@ -187,7 +194,7 @@ class GatewayConfig(BaseModel):
 
 class VectorSearchConfig(BaseModel):
     enabled: bool = True
-    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
     dimension: int = 384
 
 
@@ -197,14 +204,14 @@ class MemoryConfig(BaseModel):
     fts_enabled: bool = True
     implicit_learning: bool = False
     consolidation_idle_seconds: int = Field(default=60, ge=1, le=3600)
-    consolidation_min_user_turns: int = Field(default=4, ge=1, le=100)
+    consolidation_min_user_turns: int = Field(default=1, ge=1, le=100)
     consolidation_sweep_minutes: int = Field(default=10, ge=1, le=59)
     vector_search: VectorSearchConfig = Field(default_factory=VectorSearchConfig)
 
 
 class SkillsConfig(BaseModel):
     directory: str = "~/.makima/skills"
-    auto_synthesize: bool = True
+    auto_synthesize: bool = False
 
 
 class SandboxToolsConfig(BaseModel):
@@ -242,14 +249,14 @@ class ToolSelectionConfig(BaseModel):
     # discovery (`discover_tools`) and low-confidence fail-open preserve full reachability
     # without sending every schema every turn.
     max_candidates: int = Field(default=32, ge=1)
-    high_confidence_candidates: int = Field(default=16, ge=1)
-    medium_confidence_candidates: int = Field(default=20, ge=1)
+    high_confidence_candidates: int = Field(default=24, ge=1)
+    medium_confidence_candidates: int = Field(default=28, ge=1)
     high_confidence_similarity: float = Field(default=0.55, ge=-1.0, le=1.0)
     medium_confidence_similarity: float = Field(default=0.35, ge=-1.0, le=1.0)
-    minimum_candidates: int = Field(default=20, ge=1)
+    minimum_candidates: int = Field(default=24, ge=1)
     minimum_similarity: float = Field(default=0.15, ge=-1.0, le=1.0)
-    per_intent_candidates: int = Field(default=5, ge=1)
-    llm_intent_decomposition: bool = True
+    per_intent_candidates: int = Field(default=6, ge=1)
+    llm_intent_decomposition: bool = False
     synthetic_index_enabled: bool = True
 
 
@@ -268,10 +275,10 @@ class SoundDeviceVoiceConfig(BaseModel):
 
 class VoiceConfig(BaseModel):
     engine: str = "gemini_live"  # Exclusively Gemini 3.8 Live native voice (No TTS)
-    model: str = "gemini-2.0-flash-exp"
+    model: str = "gemini-3.8-live"
     voice_name: str = "Aoede"  # Aoede, Charon, Fenrir, Kore, Puck
     jarvis_mode: bool = True
-    wake_words: List[str] = Field(default_factory=lambda: ["makima", "hey makima", "jarvis", "suno makima"])
+    wake_words: List[str] = Field(default_factory=lambda: ["neurix", "hey neurix", "neurix ai", "jarvis", "suno neurix"])
     followup_window_s: float = 10.0
     sounddevice: SoundDeviceVoiceConfig = Field(default_factory=SoundDeviceVoiceConfig)
 

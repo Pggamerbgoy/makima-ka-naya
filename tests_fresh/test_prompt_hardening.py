@@ -99,7 +99,7 @@ async def test_engine_run_injects_runtime_context_transiently_preserving_prefix(
 
     # 1. System prompt provided to router must match DEFAULT_HERMES_SYSTEM_PROMPT (100% static prefix, no dynamic live timestamps)
     assert captured_system_prompt is not None
-    assert "Yukino Yukinoshita" in captured_system_prompt
+    assert "NEURIX AI" in captured_system_prompt
     assert "Current Time: " not in captured_system_prompt
 
     # 2. Router received the message with transient <runtime_context> attached to tail

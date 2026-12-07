@@ -33,8 +33,8 @@ DEFAULT_USER_TEMPLATE = """# User Profile & Persona
 DEFAULT_MEMORY_TEMPLATE = """# Long-Term Facts & Knowledge Base
 
 ### Architecture & System
-- Assistant Persona: Yukino Yukinoshita (雪ノ下 雪乃) from Oregairu — Service Club President, composed, razor-sharp, perfectionist.
-- Initialized Makima v2 Dual-Tier Memory Engine.
+- Assistant Persona: NEURIX AI — composed, razor-sharp, dependable personal desktop AI assistant.
+- Initialized NEURIX AI Dual-Tier Memory Engine.
 - Free-tier model routing and dynamic zero-cost architecture enabled.
 - System operates under dynamic path resolution with zero hardcoded OS paths.
 """

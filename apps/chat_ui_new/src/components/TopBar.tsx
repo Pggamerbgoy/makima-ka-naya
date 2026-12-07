@@ -1,5 +1,6 @@
 import clsx from 'clsx';
 import { Boxes, Library, MessageSquare, Moon, PanelLeft, PanelRight, Settings, Sun, Activity, type LucideIcon } from 'lucide-react';
+import { VoiceControls } from '../features/chat/VoiceControls';
 import { useUi, type View } from '../state/ui';
 
 const NAV: Array<{ view: View; label: string; Icon: LucideIcon }> = [
@@ -38,7 +39,7 @@ export function TopBar() {
       >
         <PanelLeft size={16} />
       </button>
-      <span className="hidden shrink-0 px-1 text-sm font-semibold tracking-wide min-[640px]:inline">Makima</span>
+      <span className="hidden shrink-0 px-1 text-sm font-semibold tracking-wide min-[640px]:inline">NEURIX AI</span>
 
       <nav className="flex min-w-0 items-center gap-0.5 overflow-x-auto whitespace-nowrap sm:ml-1 sm:gap-1" aria-label="Primary">
         {NAV.map(({ view: v, label, Icon }) => (
@@ -72,6 +73,7 @@ export function TopBar() {
           <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-current" />
           <span className="hidden min-[640px]:inline">{connection}</span>
         </span>
+        <VoiceControls variant="topbar" syncSettings />
         <button
           type="button"
           className={clsx(iconBtn, 'shrink-0')}

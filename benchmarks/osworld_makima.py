@@ -143,6 +143,7 @@ class MakimaOSWorldAgent:
         result = await self.engine.run(
             prompt=prompt,
             system_prompt=OSWORLD_SYSTEM_PROMPT,
+            replace_system_prompt=True,
             tools=self.registry,
             task=self.task_cascade,
             max_turns=self.max_turns,

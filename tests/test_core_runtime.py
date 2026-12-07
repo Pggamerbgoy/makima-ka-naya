@@ -75,7 +75,7 @@ from makima.tools.terminal.runner import execute_command, resolve_command_args
 
 def test_config_loading_and_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = get_settings(force_reload=True)
-    assert settings.app.name == "Makima"
+    assert settings.app.name == "NEURIX AI"
     assert settings.app.version == "2.0.0"
     assert "gemini" in settings.providers.backends
     assert "groq" in settings.providers.backends
@@ -988,7 +988,7 @@ def test_audit_fixes_suite(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     monkeypatch.setenv("MAKIMA_SERVE_UI", "1")
     response = TestClient(create_app(ui_dist_path=empty_dist)).get("/")
     assert response.status_code == 200
-    assert "Makima Backend Server Active" in response.text
+    assert "NEURIX AI Backend Server Active" in response.text
     assert "npm run build --prefix apps/chat_ui" in response.text
 
     # 2. terminate_process triggers HITL permission

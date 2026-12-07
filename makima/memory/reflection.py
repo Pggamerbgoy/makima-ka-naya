@@ -293,7 +293,7 @@ class ImplicitPreferenceLearner:
 
 
         system_prompt = (
-            "You are Makima's User Preference Analyzer. "
+            "You are NEURIX AI's User Preference Analyzer. "
             "Analyze the conversation turn to determine if the user stated a persistent personal preference, "
             "habit, preferred tool/language, or behavioral correction for the AI assistant.\n"
             "Rules:\n"

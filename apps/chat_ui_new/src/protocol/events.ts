@@ -27,7 +27,10 @@ export interface UserMessageFrame {
   temperature?: number;
   system_prompt?: string;
   backend?: string;
-  operation?: string; // stored in message metadata; e.g. 'send' | 'canvas_edit'
+  operation?: 'send' | 'regenerate' | 'canvas_edit' | string; // stored in message metadata
+  parent_message_id?: string;
+  replace_message_id?: string;
+  variant_id?: string;
 }
 
 export type ClientFrame =
@@ -79,8 +82,8 @@ export type ServerEvent =
       parent_message_id?: string;
       variant_id?: string;
     })
-  | (Base & { type: 'error'; message: string; steps?: ExecutionStep[]; message_id?: string })
-  | (Base & { type: 'task_cancelled'; reason?: string; steps?: ExecutionStep[] })
+  | (Base & { type: 'error'; message: string; steps?: ExecutionStep[]; message_id?: string; parent_message_id?: string })
+  | (Base & { type: 'task_cancelled'; reason?: string; steps?: ExecutionStep[]; parent_message_id?: string })
   | { type: 'pong'; timestamp: number }
   // Not emitted by the current server - handle defensively so streaming can be added later.
   | (Base & { type: 'chunk'; delta: string })
@@ -91,16 +94,54 @@ export type ConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'off
 
 // ---------- Voice: /ws/voice - makima/api/voice_ws.py ----------
 export type VoiceClientFrame =
-  | { type: 'start'; model?: string; voice_name?: string }
+  | { type: 'start'; session_id?: string; model?: string; voice_name?: string }
   | { type: 'stop' }
   | { type: 'ping' };
 // Binary frames client -> server: PCM16 mono 16 kHz. Binary frames server -> client: PCM16 mono 24 kHz.
 
+interface VoiceEventBase {
+  session_id?: string;
+}
+
 export type VoiceServerEvent =
-  | { type: 'voice_ready'; model: string; voice_name?: string; already_active?: boolean }
-  | { type: 'voice_stopped' }
-  | { type: 'voice_pong' }
-  | { type: 'voice_error'; message: string }
-  | { type: 'text'; text?: string }
-  | { type: 'turn_complete' }
-  | { type: 'interrupted' };
+  | (VoiceEventBase & {
+      type: 'voice_ready';
+      model: string;
+      voice_name?: string;
+      already_active?: boolean;
+      resumed?: boolean;
+    })
+  | (VoiceEventBase & { type: 'voice_stopped' })
+  | (VoiceEventBase & { type: 'voice_pong' })
+  | (VoiceEventBase & { type: 'voice_reconnecting'; attempt: number })
+  | (VoiceEventBase & { type: 'voice_error'; message: string })
+  | (VoiceEventBase & { type: 'text'; text?: string })
+  | (VoiceEventBase & {
+      type: 'transcription';
+      role: 'user' | 'assistant' | string;
+      text: string;
+      finished?: boolean;
+    })
+  | (VoiceEventBase & { type: 'turn_complete' })
+  | (VoiceEventBase & { type: 'interrupted' })
+  | (VoiceEventBase & { type: 'session_resumption_update'; resumable: boolean })
+  | (VoiceEventBase & {
+      type: 'tool_call';
+      name: string;
+      args: Record<string, unknown>;
+      call_id?: string;
+    })
+  | (VoiceEventBase & {
+      type: 'tool_result';
+      name: string;
+      call_id: string;
+      result: unknown;
+    })
+  | (VoiceEventBase & { type: 'tool_call_cancellation'; call_ids: string[] })
+  | (VoiceEventBase & {
+      type: 'background_task_result';
+      task_id: string;
+      status: 'completed' | 'cancelled' | 'failed' | string;
+      result?: unknown;
+      message?: string;
+    });

@@ -68,6 +68,7 @@ export interface SessionMessageMetadata {
   attachments?: Array<{ id?: string; name: string; mime_type?: string; size?: number }>;
   error?: string;
   cancelled?: boolean;
+  superseded?: boolean;
   operation?: string;
   [key: string]: unknown;
 }

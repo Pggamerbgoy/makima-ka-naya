@@ -41,7 +41,7 @@ export function EmptyChat({ onSelectPrompt }: EmptyChatProps) {
 
       <h2 className="text-lg font-bold text-ink mb-1">What can I help you build?</h2>
       <p className="mb-6 max-w-md text-sm leading-relaxed text-ink-dim sm:mb-8 sm:text-xs">
-        Makima is your personal desktop agent capable of executing local tools, managing system state, and generating artifacts.
+        NEURIX AI is your personal desktop agent capable of executing local tools, managing system state, and generating artifacts.
       </p>
 
       <div className="mb-6 grid w-full grid-cols-1 gap-2.5 text-left sm:mb-8 sm:grid-cols-2 sm:gap-3">

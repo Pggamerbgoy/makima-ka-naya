@@ -833,7 +833,7 @@ class SentinelEventDaemon:
             return
 
         app_name = active_win.get("process") or "Code Editor"
-        title = f"Makima Sentinel ⚠️ {trace_info.language} Error"
+        title = f"NEURIX AI Sentinel ⚠️ {trace_info.language} Error"
         summary = trace_info.summary()
         body = f"[{app_name}] {summary}\nKya main error diagnose karke fix generate kar doon?"
 
@@ -905,11 +905,11 @@ class SentinelEventDaemon:
             return
 
         if event.event_type == "crash_log":
-            title = "Makima Sentinel 💥 Crash Log Detected"
+            title = "NEURIX AI Sentinel 💥 Crash Log Detected"
             body = f"Crash file '{event.filename}' created. Kya main iska traceback inspect karoon?"
             btn_text = "Inspect Log"
         else:
-            title = "Makima Sentinel 📦 Download Complete"
+            title = "NEURIX AI Sentinel 📦 Download Complete"
             body = f"Downloaded '{event.filename}' ({event.size_mb:.1f} MB). Kya ise explore ya workspace me move kar doon?"
             btn_text = "Open Folder"
 
@@ -946,13 +946,13 @@ class SentinelEventDaemon:
             return
 
         if event.alert_type == "high_ram":
-            title = "Makima Sentinel 🛑 High RAM Alert"
+            title = "NEURIX AI Sentinel 🛑 High RAM Alert"
             body = (
                 f"System RAM {event.system_ram_percent:.0f}%! {event.process_name} (PID {event.pid}) "
                 f"is consuming {event.memory_mb:.0f} MB RAM. Kill kar doon?"
             )
         else:
-            title = "Makima Sentinel ⚡ Runaway CPU Alert"
+            title = "NEURIX AI Sentinel ⚡ Runaway CPU Alert"
             body = (
                 f"{event.process_name} (PID {event.pid}) is using {event.cpu_percent:.0f}% CPU! "
                 f"Kya ise kill kar doon?"
